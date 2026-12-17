@@ -20,8 +20,9 @@ use samx_core::sort::{Input, OutKind, RecordWriter, errno_text};
 use super::ksort::{hash_x31_wang, introsort};
 use super::out::Out;
 
-/// Bucket bytes kept in memory before spilling to the temporary files.
-pub const MEM_BUDGET: usize = 64 << 20;
+/// Bucket bytes kept in memory before spilling to the temporary files (the default `-m` of
+/// `sort`).
+pub const MEM_BUDGET: usize = 768 << 20;
 
 /// Bytes in front of each record in a bucket: its length and its name hash.
 const FRAME: usize = 8;

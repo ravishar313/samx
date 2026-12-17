@@ -1084,6 +1084,8 @@ impl Default for WriterOptions {
 enum TextOut {
     Plain(Output),
     Bgzf(Box<BgzfWriter>),
+    /// Plain text, with raw records formatted on worker threads.
+    Par(Box<crate::sam_par::ParSam>),
 }
 
 impl TextOut {
@@ -1094,6 +1096,7 @@ impl TextOut {
                 w.flush_try(line.len())?;
                 w.write(line)
             }
+            Self::Par(p) => p.put_text(line),
         }
     }
 
@@ -1101,6 +1104,7 @@ impl TextOut {
         match self {
             Self::Plain(mut w) => w.flush(),
             Self::Bgzf(w) => w.finish().map(|_| ()),
+            Self::Par(p) => p.finish(),
         }
     }
 }
@@ -1131,7 +1135,15 @@ pub struct AlignmentWriter {
     line: Vec<u8>,
     /// `--write-index` of BAM or SAM.gz output.
     index: Option<crate::sort::OtfIndex>,
+    /// Worker threads plain SAM output may format raw records on (0: none).
+    par_threads: usize,
+    /// Raw records written as plain SAM so far, up to [`PAR_AFTER`].
+    raw_sam: u32,
 }
+
+/// Raw records formatted on the calling thread before plain SAM output starts its worker
+/// threads: a small output is done before the threads would have started.
+const PAR_AFTER: u32 = 4096;
 
 impl AlignmentWriter {
     pub fn new(out: Output, opts: WriterOptions) -> io::Result<Self> {
@@ -1160,7 +1172,11 @@ impl AlignmentWriter {
             })),
             OutFormat::Bam => Sink::Bam(bgzf(out)),
         };
-        Ok(Self::with_sink(sink))
+        let mut w = Self::with_sink(sink);
+        if opts.threads > 0 && matches!(w.sink, Sink::Sam(TextOut::Plain(_))) {
+            w.par_threads = opts.threads;
+        }
+        Ok(w)
     }
 
     fn with_sink(sink: Sink) -> Self {
@@ -1169,6 +1185,8 @@ impl AlignmentWriter {
             enc: bam::io::Writer::from(Vec::new()),
             line: Vec::new(),
             index: None,
+            par_threads: 0,
+            raw_sam: 0,
         }
     }
 
@@ -1245,6 +1263,7 @@ impl AlignmentWriter {
         match &mut self.sink {
             Sink::Fastx(_) => Ok(()),
             Sink::Sam(TextOut::Plain(w)) => w.write_all(&header.sam_text()),
+            Sink::Sam(TextOut::Par(p)) => p.put_text(&header.sam_text()),
             Sink::Sam(TextOut::Bgzf(w)) => {
                 w.write(&header.sam_text())?;
                 w.flush()
@@ -1313,9 +1332,33 @@ impl AlignmentWriter {
         use crate::raw::RawRecord;
         match &mut self.sink {
             Sink::Sam(out) => {
+                if let TextOut::Par(p) = &mut *out
+                    && crate::raw::sam::raw_ok(names.len(), rec)
+                {
+                    return p.put_raw(rec);
+                }
+                // Also a record the workers must not see: its error is reported here, as the
+                // single-threaded writer reports it.
                 self.line.clear();
                 crate::raw::sam::format_record(names, rec, &mut self.line)?;
-                out.put_line(&self.line)
+                out.put_line(&self.line)?;
+                if self.par_threads > 0 && matches!(out, TextOut::Plain(_)) {
+                    self.raw_sam += 1;
+                    if self.raw_sam >= PAR_AFTER {
+                        let threads = std::mem::take(&mut self.par_threads);
+                        let plain = std::mem::replace(out, TextOut::Plain(Box::new(io::sink())));
+                        *out = match plain {
+                            TextOut::Plain(w) => {
+                                match crate::sam_par::ParSam::new(w, threads, names) {
+                                    Ok(p) => TextOut::Par(Box::new(p)),
+                                    Err(w) => TextOut::Plain(w),
+                                }
+                            }
+                            other => other,
+                        };
+                    }
+                }
+                Ok(())
             }
             Sink::Bam(w) => {
                 if rec.l_read_name() > 255 {

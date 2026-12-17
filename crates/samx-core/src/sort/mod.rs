@@ -14,6 +14,7 @@ mod header;
 mod input;
 mod merge;
 mod merge_header;
+mod names;
 mod order;
 mod output;
 pub mod record;
@@ -313,7 +314,7 @@ fn run<O: Order>(o: &O, mut ctx: Ctx<'_>, mut input: Input) -> Result<(), SortEr
         batch.free();
         Vec::new()
     } else {
-        let b = sort_blocks(o, &mut batch, n_threads);
+        let b = sort_blocks(o, &mut batch, n_threads, ctx.io_threads);
         batch.shrink_unused();
         b
     };
@@ -342,7 +343,7 @@ fn spill<O: Order>(
     fn_counter: &mut usize,
 ) -> Result<(), SortError> {
     let n_threads = ctx.n_threads;
-    let bounds = sort_blocks(o, batch, n_threads);
+    let bounds = sort_blocks(o, batch, n_threads, ctx.io_threads);
     let n_files = temps.files.len();
     let consolidate_from = if n_files - *n_big_files >= MAX_TMP_FILES / 2 {
         *n_big_files

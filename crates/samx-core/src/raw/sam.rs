@@ -88,13 +88,51 @@ pub fn push_seq(rec: &[u8], out: &mut Vec<u8>) {
     let seq = &rec[seq_at..seq_at + l_seq.div_ceil(2)];
     let start = out.len();
     out.resize(start + l_seq, 0);
-    let (pairs, rest) = out[start..].as_chunks_mut::<2>();
-    for (d, &b) in pairs.iter_mut().zip(seq) {
+    unpack_seq(seq, &mut out[start..]);
+}
+
+/// The bases of the packed sequence `seq` as text into `out` (`out.len()` bases, two per byte
+/// of `seq`, high nibble first).
+pub fn unpack_seq(seq: &[u8], out: &mut [u8]) {
+    let done = unpack_seq_wide(seq, out);
+    let last_byte = out.len() / 2;
+    let (pairs, rest) = out[2 * done..].as_chunks_mut::<2>();
+    for (d, &b) in pairs.iter_mut().zip(&seq[done..]) {
         *d = NT16_PAIRS[b as usize];
     }
     if let [last] = rest {
-        *last = NT16[(seq[l_seq / 2] >> 4) as usize];
+        *last = NT16[(seq[last_byte] >> 4) as usize];
     }
+}
+
+/// [`unpack_seq`] sixteen packed bytes (32 bases) at a time: both nibbles of every byte go
+/// through one table lookup, and the two results are stored interleaved. Returns the packed
+/// bytes done.
+#[cfg(target_arch = "aarch64")]
+fn unpack_seq_wide(seq: &[u8], out: &mut [u8]) -> usize {
+    use std::arch::aarch64::{
+        uint8x16x2_t, vandq_u8, vdupq_n_u8, vld1q_u8, vqtbl1q_u8, vshrq_n_u8, vst2q_u8,
+    };
+    let blocks = (out.len() / 32).min(seq.len() / 16);
+    // SAFETY: NEON is part of every aarch64 target samx builds for. Block `i` reads
+    // `seq[16 * i..16 * i + 16]` and writes `out[32 * i..32 * i + 32]`, both in bounds by the
+    // `blocks` limit above.
+    unsafe {
+        let table = vld1q_u8(NT16.as_ptr());
+        let low = vdupq_n_u8(0x0f);
+        for i in 0..blocks {
+            let b = vld1q_u8(seq.as_ptr().add(16 * i));
+            let hi = vqtbl1q_u8(table, vshrq_n_u8::<4>(b));
+            let lo = vqtbl1q_u8(table, vandq_u8(b, low));
+            vst2q_u8(out.as_mut_ptr().add(32 * i), uint8x16x2_t(hi, lo));
+        }
+    }
+    blocks * 16
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn unpack_seq_wide(_seq: &[u8], _out: &mut [u8]) -> usize {
+    0
 }
 
 /// Corrupted aux data (`sam_format1` fails with `EINVAL` after logging).
@@ -182,6 +220,66 @@ pub fn format_record<N: AsRef<[u8]>>(names: &[N], rec: &[u8], out: &mut Vec<u8>)
     }
     out.push(b'\n');
     Ok(())
+}
+
+/// Whether [`format_record`] formats `rec` without an error, given `n_names` reference names:
+/// the reference ids it prints are in range and every aux field is well formed. Its checks are
+/// [`format_record`]'s and [`format_aux1`]'s, in their order, without the output.
+pub fn raw_ok(n_names: usize, rec: &[u8]) -> bool {
+    let tid = rec.tid();
+    if tid >= 0 && tid as usize >= n_names {
+        return false;
+    }
+    let mtid = rec.mtid();
+    if mtid >= 0 && mtid != tid && mtid as usize >= n_names {
+        return false;
+    }
+    let (_, aux) = super::mem_view(rec);
+    let end = aux.len();
+    let mut s = 0;
+    while end - s >= 4 {
+        let mut p = s + 3;
+        let fixed = match aux[s + 2] {
+            b'C' | b'c' | b'A' => 1,
+            b'S' | b's' => 2,
+            b'I' | b'i' | b'f' => 4,
+            b'd' => 8,
+            b'Z' | b'H' => {
+                let Some(z) = aux[p..].iter().position(|&b| b == 0) else {
+                    return false;
+                };
+                s = p + z + 1;
+                continue;
+            }
+            b'B' => {
+                let size = match aux[p] {
+                    b'c' | b'C' => 1,
+                    b's' | b'S' => 2,
+                    b'i' | b'I' | b'f' => 4,
+                    // `B:A` has a size but no formatter; anything else has no size.
+                    _ => return false,
+                };
+                p += 1;
+                if end - p < 4 {
+                    return false;
+                }
+                let n = le_u32(&aux[p..]) as usize;
+                p += 4;
+                if (end - p) / size < n {
+                    return false;
+                }
+                s = p + n * size;
+                continue;
+            }
+            _ => return false,
+        };
+        // One-byte values are read unchecked by `format_aux1` (the loop test leaves a byte).
+        if fixed > 1 && end - p < fixed {
+            return false;
+        }
+        s = p + fixed;
+    }
+    true
 }
 
 /// `sam_format_aux1` for the field at `aux[s..]` (tag, type, value); returns the index after it
@@ -313,6 +411,79 @@ pub fn format_aux1(aux: &[u8], s: usize, out: &mut Vec<u8>) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    /// The NEON sequence path against the per-base table, at every length around its blocks.
+    #[test]
+    fn unpack_seq_matches_per_base() {
+        let mut x = 0x2545_f491u32;
+        for len in 0..200usize {
+            let seq: Vec<u8> = (0..len.div_ceil(2))
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    x as u8
+                })
+                .collect();
+            let want: Vec<u8> = (0..len)
+                .map(|i| super::NT16[((seq[i >> 1] >> ((!i & 1) << 2)) & 0xf) as usize])
+                .collect();
+            let mut got = vec![0u8; len];
+            super::unpack_seq(&seq, &mut got);
+            assert_eq!(got, want, "len {len}");
+        }
+    }
+
+    /// `raw_ok` agrees with `format_record` on records with every kind of aux field, whole and
+    /// cut short at every length.
+    #[test]
+    fn raw_ok_matches_format_record() {
+        let mut aux: Vec<u8> = Vec::new();
+        aux.extend_from_slice(
+            b"aaC\x07bbc\xf9ccS\x01\x02dds\x01\x82eeI\x01\x02\x03\x04ffi\x01\x02\x03\x84",
+        );
+        aux.extend_from_slice(
+            b"ggAxhhf\x00\x00\x80\x3fiid\x00\x00\x00\x00\x00\x00\xf0\x3fjjZtext\x00kkH1AE3\x00",
+        );
+        aux.extend_from_slice(b"llBc\x02\x00\x00\x00\x01\xffmmBS\x02\x00\x00\x00\x01\x00\x02\x00");
+        aux.extend_from_slice(
+            b"nnBf\x01\x00\x00\x00\x00\x00\x80\x3fooBI\x01\x00\x00\x00\x09\x00\x00\x00",
+        );
+        let tails: [&[u8]; 6] = [
+            b"",
+            b"ppBA\x01\x00\x00\x00x",
+            b"qqBq\x01\x00\x00\x00x",
+            b"rrQ\x01",
+            b"ssBc\xff\xff\xff\x7f\x01",
+            b"ttZnever ends",
+        ];
+        let names: [&[u8]; 2] = [b"chr1", b"chr2"];
+        let mut checked = 0;
+        for tail in tails {
+            let mut all = aux.clone();
+            all.extend_from_slice(tail);
+            for cut in 0..=all.len() {
+                for (tid, mtid) in [(0i32, 0i32), (1, -1), (-1, 1), (2, 0), (0, 2), (0, 1)] {
+                    let mut rec = vec![0u8; 32];
+                    rec[0..4].copy_from_slice(&tid.to_le_bytes());
+                    rec[8] = 2;
+                    rec[20..24].copy_from_slice(&mtid.to_le_bytes());
+                    rec.extend_from_slice(b"r\0");
+                    rec.extend_from_slice(&all[..cut]);
+                    let mut out = Vec::new();
+                    // `format_record` logs the corrupted ones to stderr.
+                    let formatted = super::format_record(&names, &rec, &mut out).is_ok();
+                    assert_eq!(
+                        super::raw_ok(names.len(), &rec),
+                        formatted,
+                        "cut {cut} tid {tid} mtid {mtid}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 1000);
+    }
+
     #[test]
     fn push_u64_matches_display() {
         let mut values: Vec<u64> = (0..100_000).collect();

@@ -22,6 +22,7 @@ pub mod pileup;
 pub mod raw;
 pub mod rawbam;
 pub mod region;
+mod sam_par;
 pub mod samfast;
 pub mod samline;
 pub mod sort;

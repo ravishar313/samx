@@ -206,7 +206,45 @@ enum Mode {
         workers: Vec<thread::JoinHandle<()>>,
         writer: Option<thread::JoinHandle<io::Result<Sink>>>,
         raw_pool: Arc<BufPool>,
+        /// The calling thread's share of the work: when the job queue is full it compresses
+        /// the block itself instead of sleeping until a worker frees a slot.
+        own: Own,
     },
+}
+
+/// What the calling thread needs to compress a block itself and hand it to the writer thread.
+struct Own {
+    comp: Option<(i32, Compressor)>,
+    done: mpsc::SyncSender<Done>,
+    comp_pool: Arc<BufPool>,
+}
+
+/// Compress one job and pass the result on. `false` when the writer thread is gone.
+fn run_job(
+    comp: &mut Option<(i32, Compressor)>,
+    level: i32,
+    job: Job,
+    raw_pool: &BufPool,
+    comp_pool: &BufPool,
+    done: &mpsc::SyncSender<Done>,
+) -> bool {
+    let ulen = job.data.len();
+    let mut out = comp_pool.get();
+    let res = if ulen == 0 {
+        out.clear();
+        Ok(out)
+    } else {
+        compress_block(comp, level, &job.data, &mut out).map(|()| out)
+    };
+    raw_pool.put(job.data);
+    done.send(Done {
+        seq: job.seq,
+        comp: res,
+        ulen,
+        entries: job.entries,
+        init: job.init,
+    })
+    .is_ok()
 }
 
 struct Job {
@@ -272,26 +310,7 @@ impl BgzfWriter {
                                     Err(_) => return,
                                 };
                                 let Ok(job) = job else { return };
-                                let ulen = job.data.len();
-                                let mut out = comp_pool.get();
-                                let res = if ulen == 0 {
-                                    out.clear();
-                                    Ok(out)
-                                } else {
-                                    compress_block(&mut comp, level, &job.data, &mut out)
-                                        .map(|()| out)
-                                };
-                                raw_pool.put(job.data);
-                                if dtx
-                                    .send(Done {
-                                        seq: job.seq,
-                                        comp: res,
-                                        ulen,
-                                        entries: job.entries,
-                                        init: job.init,
-                                    })
-                                    .is_err()
-                                {
+                                if !run_job(&mut comp, level, job, &raw_pool, &comp_pool, &dtx) {
                                     return;
                                 }
                             }
@@ -299,7 +318,11 @@ impl BgzfWriter {
                         .ok()
                 })
                 .collect();
-            drop(dtx);
+            let own = Own {
+                comp: None,
+                done: dtx,
+                comp_pool: Arc::clone(&comp_pool),
+            };
             if workers.is_empty() {
                 Mode::Single {
                     comp: None,
@@ -354,6 +377,7 @@ impl BgzfWriter {
                         workers,
                         writer: Some(writer),
                         raw_pool,
+                        own,
                     },
                     Err(_) => {
                         drop(jtx);
@@ -404,7 +428,12 @@ impl BgzfWriter {
                 sink.put(cbuf, self.block.len(), &entries, init)?;
                 self.block.clear();
             }
-            Mode::Multi { jobs, raw_pool, .. } => {
+            Mode::Multi {
+                jobs,
+                raw_pool,
+                own,
+                ..
+            } => {
                 let data = std::mem::replace(&mut self.block, raw_pool.get());
                 let job = Job {
                     seq: self.seq,
@@ -413,7 +442,19 @@ impl BgzfWriter {
                     init,
                 };
                 self.seq += 1;
-                let sent = jobs.as_ref().is_some_and(|j| j.send(job).is_ok());
+                let sent = match jobs.as_ref().map(|j| j.try_send(job)) {
+                    Some(Ok(())) => true,
+                    // Every worker is busy and the queue is full: do this block here.
+                    Some(Err(mpsc::TrySendError::Full(job))) => run_job(
+                        &mut own.comp,
+                        self.level,
+                        job,
+                        raw_pool,
+                        &own.comp_pool,
+                        &own.done,
+                    ),
+                    _ => false,
+                };
                 if !sent {
                     return Err(io::Error::other("BGZF compression threads stopped"));
                 }
@@ -481,9 +522,12 @@ impl BgzfWriter {
                 mut jobs,
                 workers,
                 mut writer,
+                own,
                 ..
             } => {
                 jobs.take();
+                // The writer thread ends when every sender of finished blocks is gone.
+                drop(own);
                 for w in workers {
                     let _ = w.join();
                 }

@@ -89,6 +89,12 @@ fn inflate_batch(
 
 type JobQueue = Arc<Mutex<mpsc::Receiver<Job>>>;
 
+fn run_job(decomp: &mut Decompressor, job: Job, raw_pool: &Pool, out_pool: &Pool) {
+    let res = inflate_batch(decomp, &job.raw, &job.lens, job.start, out_pool.get());
+    raw_pool.put(job.raw);
+    let _ = job.reply.send(res);
+}
+
 fn worker(jobs: &JobQueue, raw_pool: &Pool, out_pool: &Pool) {
     let mut decomp = Decompressor::new();
     loop {
@@ -97,9 +103,33 @@ fn worker(jobs: &JobQueue, raw_pool: &Pool, out_pool: &Pool) {
             Err(_) => return,
         };
         let Ok(job) = job else { return };
-        let res = inflate_batch(&mut decomp, &job.raw, &job.lens, job.start, out_pool.get());
-        raw_pool.put(job.raw);
-        let _ = job.reply.send(res);
+        run_job(&mut decomp, job, raw_pool, out_pool);
+    }
+}
+
+/// Wait for a batch's result, inflating queued batches on this thread meanwhile. A worker
+/// waiting for work holds the queue's lock, so a failed `try_lock` means nothing is queued.
+fn recv_helping(
+    reply: &mpsc::Receiver<Done>,
+    jobs: &JobQueue,
+    decomp: &mut Decompressor,
+    raw_pool: &Pool,
+    out_pool: &Pool,
+) -> Result<Done, mpsc::RecvError> {
+    loop {
+        match reply.try_recv() {
+            Ok(done) => return Ok(done),
+            Err(mpsc::TryRecvError::Disconnected) => return Err(mpsc::RecvError),
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        let job = match jobs.try_lock() {
+            Ok(g) => g.try_recv().ok(),
+            Err(_) => None,
+        };
+        match job {
+            Some(job) => run_job(decomp, job, raw_pool, out_pool),
+            None => return reply.recv(),
+        }
     }
 }
 
@@ -176,7 +206,14 @@ enum Source {
         decomp: Box<Decompressor>,
         raw: Vec<u8>,
     },
-    Threaded(mpsc::Receiver<Msg>),
+    Threaded {
+        ordered: mpsc::Receiver<Msg>,
+        /// The workers' queue: the consumer inflates a queued batch itself instead of sleeping
+        /// until its own is ready.
+        jobs: JobQueue,
+        raw_pool: Arc<Pool>,
+        decomp: Box<Decompressor>,
+    },
 }
 
 /// A BAM stream after its first block: header and record access over inflated batches.
@@ -248,10 +285,16 @@ impl BamScanner {
                     .spawn(move || worker(&jobs, &rp, &op));
             }
             let (otx, orx) = mpsc::sync_channel::<Msg>(threads * 2);
-            let _ = thread::Builder::new()
-                .name("bam-read".into())
-                .spawn(move || reader(inner, pos, &jtx, &otx, &raw_pool));
-            Source::Threaded(orx)
+            let _ = thread::Builder::new().name("bam-read".into()).spawn({
+                let raw_pool = Arc::clone(&raw_pool);
+                move || reader(inner, pos, &jtx, &otx, &raw_pool)
+            });
+            Source::Threaded {
+                ordered: orx,
+                jobs,
+                raw_pool,
+                decomp: Box::new(Decompressor::new()),
+            }
         };
     }
 
@@ -260,8 +303,14 @@ impl BamScanner {
         self.start();
         match &mut self.src {
             Source::Pending { .. } | Source::Done => Ok(None),
-            Source::Threaded(rx) => match rx.recv() {
-                Ok(Msg::Batch(r)) => match r.recv() {
+            Source::Threaded {
+                ordered,
+                jobs,
+                raw_pool,
+                decomp,
+            } => match ordered.recv() {
+                Ok(Msg::Batch(r)) => match recv_helping(&r, jobs, decomp, raw_pool, &self.out_pool)
+                {
                     Ok(done) => done.map(Some),
                     Err(_) => Err(io::Error::other("BGZF worker thread failed")),
                 },

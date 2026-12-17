@@ -7,7 +7,7 @@
 //! * [`compress`] writes BGZF the way `bgzf_write` + `bgzf_close` do in a single thread with
 //!   htslib's default level (6, which htslib maps to libdeflate level 7).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, Read, Seek, SeekFrom};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -338,6 +338,10 @@ struct Pipeline<R> {
     /// stream when it stops.
     ordered: Option<mpsc::Receiver<Ordered>>,
     reader: Option<thread::JoinHandle<R>>,
+    /// The workers' job queue and a decompressor for the consuming thread, which inflates
+    /// queued batches itself while the batch it needs is not ready ([`recv_helping`]).
+    job_rx: Arc<Mutex<mpsc::Receiver<Job>>>,
+    decomp: Decompressor,
 }
 
 impl<R: Read> Pipeline<R> {
@@ -372,6 +376,8 @@ impl<R: Read> Pipeline<R> {
             pool,
             ordered: None,
             reader: None,
+            job_rx: rx,
+            decomp: Decompressor::new(),
         })
     }
 
@@ -412,6 +418,65 @@ impl<R: Read> Pipeline<R> {
                 .ok()
                 .and_then(|mut s| s.take())
                 .expect("stream not taken by a thread that never started")),
+        }
+    }
+
+    /// Before a seek throws the read-ahead away: keep the blocks already inflated, which the
+    /// next region most likely reads.
+    fn harvest(&mut self, cache: &mut BlockCache) {
+        fn keep(cache: &mut BlockCache, items: impl IntoIterator<Item = Item>) -> bool {
+            for item in items {
+                match item {
+                    Item::Block {
+                        start,
+                        end,
+                        data,
+                        len,
+                    } => {
+                        if len > 0 {
+                            cache.put((start, len, end), data);
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            true
+        }
+        if !keep(cache, self.ready.drain(..)) {
+            return;
+        }
+        // Batches no worker has started are dropped (an idle worker holds the lock: then the
+        // queue is empty). The workers finish the ones they have started before they exit, so
+        // waiting for those costs nothing more.
+        while let Ok(q) = self.job_rx.try_lock() {
+            if q.try_recv().is_err() {
+                break;
+            }
+        }
+        let wait = self.ordered.is_none();
+        while let Some(rx) = self.inflight.pop_front() {
+            let got = if wait {
+                rx.recv().ok()
+            } else {
+                rx.try_recv().ok()
+            };
+            if let Some(items) = got
+                && !keep(cache, items)
+            {
+                return;
+            }
+        }
+        if let Some(ordered) = &self.ordered {
+            while let Ok(Ordered::Batch(rx)) = ordered.try_recv() {
+                match rx.try_recv() {
+                    Ok(items) => {
+                        if !keep(cache, items) {
+                            return;
+                        }
+                    }
+                    Err(_) => return,
+                }
+            }
         }
     }
 
@@ -471,10 +536,14 @@ impl<R: Read> Pipeline<R> {
                     return self.tail.take().unwrap_or(Item::Eof);
                 }
                 match ordered.recv() {
-                    Ok(Ordered::Batch(rx)) => match rx.recv() {
-                        Ok(items) => self.ready.extend(items),
-                        Err(_) => return Item::Err(io::Error::other("BGZF worker thread failed")),
-                    },
+                    Ok(Ordered::Batch(rx)) => {
+                        match recv_helping(&rx, &self.job_rx, &mut self.decomp, &self.pool) {
+                            Ok(items) => self.ready.extend(items),
+                            Err(_) => {
+                                return Item::Err(io::Error::other("BGZF worker thread failed"));
+                            }
+                        }
+                    }
                     Ok(Ordered::Tail(item)) => {
                         self.raw_done = true;
                         self.tail = Some(item);
@@ -497,7 +566,7 @@ impl<R: Read> Pipeline<R> {
                 self.submit(inner);
             }
             if let Some(rx) = self.inflight.pop_front() {
-                match rx.recv() {
+                match recv_helping(&rx, &self.job_rx, &mut self.decomp, &self.pool) {
                     Ok(items) => self.ready.extend(items),
                     Err(_) => return Item::Err(io::Error::other("BGZF worker thread failed")),
                 }
@@ -515,34 +584,62 @@ fn worker(rx: &Mutex<mpsc::Receiver<Job>>, pool: &Pool) {
             Ok(guard) => guard.recv(),
             Err(_) => return,
         };
-        let Ok((blocks, reply)) = job else { return };
-        let mut items = Vec::with_capacity(blocks.len());
-        let mut blocks = blocks.into_iter();
-        for (start, raw, n) in blocks.by_ref() {
-            let mut data = pool.get();
-            let r = inflate_block(&mut decomp, &raw[..n], &mut data[..], start);
-            pool.put(raw);
-            match r {
-                Ok(len) => {
-                    let end = start + n as u64;
-                    items.push(Item::Block {
-                        start,
-                        end,
-                        data,
-                        len,
-                    });
-                }
-                Err(e) => {
-                    pool.put(data);
-                    items.push(Item::Err(e));
-                    break;
-                }
+        let Ok(job) = job else { return };
+        run_job(&mut decomp, job, pool);
+    }
+}
+
+/// Inflate one batch and send it to whoever waits for it.
+fn run_job(decomp: &mut Decompressor, (blocks, reply): Job, pool: &Pool) {
+    let mut items = Vec::with_capacity(blocks.len());
+    let mut blocks = blocks.into_iter();
+    for (start, raw, n) in blocks.by_ref() {
+        let mut data = pool.get();
+        let r = inflate_block(decomp, &raw[..n], &mut data[..], start);
+        pool.put(raw);
+        match r {
+            Ok(len) => {
+                let end = start + n as u64;
+                items.push(Item::Block {
+                    start,
+                    end,
+                    data,
+                    len,
+                });
+            }
+            Err(e) => {
+                pool.put(data);
+                items.push(Item::Err(e));
+                break;
             }
         }
-        for (_, raw, _) in blocks {
-            pool.put(raw);
+    }
+    for (_, raw, _) in blocks {
+        pool.put(raw);
+    }
+    let _ = reply.send(items);
+}
+
+/// Wait for a batch. While it is not ready and every worker is busy, the calling thread inflates
+/// queued batches itself instead of sleeping. An idle worker holds the queue's lock while it
+/// waits, so a failed `try_lock` means there is nothing to take.
+fn recv_helping(
+    rx: &mpsc::Receiver<Vec<Item>>,
+    jobs: &Mutex<mpsc::Receiver<Job>>,
+    decomp: &mut Decompressor,
+    pool: &Pool,
+) -> Result<Vec<Item>, mpsc::RecvError> {
+    loop {
+        match rx.try_recv() {
+            Ok(items) => return Ok(items),
+            Err(mpsc::TryRecvError::Disconnected) => return Err(mpsc::RecvError),
+            Err(mpsc::TryRecvError::Empty) => {}
         }
-        let _ = reply.send(items);
+        let job = jobs.try_lock().ok().and_then(|q| q.try_recv().ok());
+        match job {
+            Some(job) => run_job(decomp, job, pool),
+            None => return rx.recv(),
+        }
     }
 }
 
@@ -608,10 +705,87 @@ impl<R> Drop for Pipeline<R> {
         }
         self.jobs = None; // the workers exit once the queue is empty
         self.inflight.clear();
+        // Nobody waits for the queued batches: drop them rather than have the workers inflate
+        // them before they exit. (An idle worker holds the lock: then the queue is empty.)
+        while let Ok(q) = self.job_rx.try_lock() {
+            if q.try_recv().is_err() {
+                break;
+            }
+        }
         for w in self.workers.drain(..) {
             let _ = w.join();
         }
     }
+}
+
+/// Inflated blocks a seeking reader keeps.
+const CACHE_BLOCKS: usize = 512;
+
+/// Inflated blocks by address, kept across seeks. Region queries seek back to the index's
+/// 16 kb granularity, so neighbouring regions read mostly the same blocks; without this each
+/// region inflates them again. The oldest block goes first.
+struct BlockCache {
+    /// Address to (data, length, end address, stamp).
+    map: HashMap<u64, (Buf, usize, u64, u64)>,
+    /// Insertion order as (address, stamp); entries whose stamp no longer matches are stale.
+    order: VecDeque<(u64, u64)>,
+    stamp: u64,
+    /// Buffers of evicted blocks, for reuse.
+    spare: Vec<Buf>,
+}
+
+impl BlockCache {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            stamp: 0,
+            spare: Vec::new(),
+        }
+    }
+
+    fn keep_spare(&mut self, b: Buf) {
+        if self.spare.len() < 4 {
+            self.spare.push(b);
+        }
+    }
+
+    fn fresh(&mut self) -> Buf {
+        self.spare.pop().unwrap_or_else(new_buf)
+    }
+
+    fn put(&mut self, (addr, len, end): (u64, usize, u64), data: Buf) {
+        self.stamp += 1;
+        if let Some(old) = self.map.insert(addr, (data, len, end, self.stamp)) {
+            self.keep_spare(old.0);
+        }
+        self.order.push_back((addr, self.stamp));
+        while self.map.len() > CACHE_BLOCKS {
+            let Some((a, s)) = self.order.pop_front() else {
+                break;
+            };
+            if self.map.get(&a).is_some_and(|e| e.3 == s)
+                && let Some(e) = self.map.remove(&a)
+            {
+                self.keep_spare(e.0);
+            }
+        }
+        if self.order.len() > CACHE_BLOCKS * 8 {
+            let map = &self.map;
+            self.order
+                .retain(|(a, s)| map.get(a).is_some_and(|e| e.3 == *s));
+        }
+    }
+
+    fn take(&mut self, addr: u64) -> Option<(Buf, usize, u64)> {
+        self.map.remove(&addr).map(|e| (e.0, e.1, e.2))
+    }
+}
+
+/// A seek whose stream has not been moved yet: blocks come from the cache until one is missing.
+struct Lazy<R> {
+    threads: Option<usize>,
+    seek: fn(&mut R, u64) -> io::Result<()>,
 }
 
 /// A BGZF reader with htslib's virtual-offset bookkeeping.
@@ -633,6 +807,13 @@ pub struct Reader<R> {
     pipeline: Option<Pipeline<R>>,
     /// `bgzf_check_EOF` of the file this was opened from (`Some(false)`: no EOF block).
     eof: Option<bool>,
+    /// The block `data` holds (address, length, end address), wherever the read position is.
+    held: Option<(u64, usize, u64)>,
+    /// Inflated blocks kept across seeks, from the second seek on (one seek is a single region
+    /// query, which reads on and never comes back).
+    cache: Option<BlockCache>,
+    seeks: u32,
+    lazy: Option<Lazy<R>>,
 }
 
 impl<R: Read> Reader<R> {
@@ -650,6 +831,10 @@ impl<R: Read> Reader<R> {
             upos: 0,
             pipeline: None,
             eof: crate::hts_log::take_opened_eof(),
+            held: None,
+            cache: None,
+            seeks: 0,
+            lazy: None,
         }
     }
 
@@ -729,6 +914,9 @@ impl<R: Read> Reader<R> {
     /// `bgzf_read_block`: load the next non-empty block; at EOF `block_length` becomes 0 and the
     /// address is left alone.
     fn read_block(&mut self) -> io::Result<()> {
+        if self.lazy.is_some() && self.read_cached()? {
+            return Ok(());
+        }
         if let Some(pipe) = self.pipeline.as_mut() {
             loop {
                 match pipe.next_item(self.inner.as_mut()) {
@@ -749,7 +937,17 @@ impl<R: Read> Reader<R> {
                         if len == 0 {
                             pipe.pool.put(data);
                         } else {
-                            pipe.pool.put(std::mem::replace(&mut self.data, data));
+                            let old = std::mem::replace(&mut self.data, data);
+                            let was = self.held.replace((start, len, end));
+                            match (self.cache.as_mut(), was) {
+                                (Some(c), Some(h)) => {
+                                    c.put(h, old);
+                                    while let Some(b) = c.spare.pop() {
+                                        pipe.pool.put(b);
+                                    }
+                                }
+                                _ => pipe.pool.put(old),
+                            }
                             self.block_offset = 0;
                             self.block_address = start;
                             self.block_length = len;
@@ -772,6 +970,7 @@ impl<R: Read> Reader<R> {
                 return Ok(());
             }
             self.htell += block_length as u64;
+            self.retire();
             let count = inflate_block(
                 &mut self.decomp,
                 &self.cblock[..block_length],
@@ -780,6 +979,7 @@ impl<R: Read> Reader<R> {
             )?;
             self.last_block_eof = count == 0;
             if count != 0 {
+                self.held = Some((block_address, count, self.htell));
                 self.block_offset = 0;
                 self.block_address = block_address;
                 self.block_length = count;
@@ -787,6 +987,58 @@ impl<R: Read> Reader<R> {
             }
             // an empty block: try the next one
         }
+    }
+
+    /// `data` is about to be overwritten: move the block it holds into the cache.
+    fn retire(&mut self) {
+        if let Some(h) = self.held.take()
+            && let Some(c) = self.cache.as_mut()
+        {
+            let fresh = c.fresh();
+            c.put(h, std::mem::replace(&mut self.data, fresh));
+        }
+    }
+
+    /// After a seek: load the block at `htell` from the cache (`true`). When it is not there
+    /// the stream is moved to `htell` and reading goes on from the file (`false`).
+    fn read_cached(&mut self) -> io::Result<bool> {
+        let at = self.htell;
+        let mut hit = self.held.filter(|h| h.0 == at);
+        if hit.is_none()
+            && let Some(c) = self.cache.as_mut()
+            && let Some((buf, len, end)) = c.take(at)
+        {
+            let old = std::mem::replace(&mut self.data, buf);
+            match self.held.take() {
+                Some(h) => c.put(h, old),
+                None => c.keep_spare(old),
+            }
+            hit = Some((at, len, end));
+        }
+        if let Some((_, len, end)) = hit {
+            self.held = hit;
+            self.block_address = at;
+            self.block_offset = 0;
+            self.block_length = len;
+            self.htell = end;
+            self.last_block_eof = false;
+            return Ok(true);
+        }
+        let Some(lazy) = self.lazy.take() else {
+            return Ok(false);
+        };
+        let inner = self
+            .inner
+            .as_mut()
+            .ok_or_else(|| io::Error::other("BGZF stream unavailable"))?;
+        (lazy.seek)(inner, at)?;
+        if let Some(n) = lazy.threads {
+            self.pipeline = Pipeline::new(n);
+            if let Some(p) = self.pipeline.as_mut() {
+                p.raw_pos = at;
+            }
+        }
+        Ok(false)
     }
 
     /// `bgzf_read`: fill `buf` as far as possible; a short count means EOF.
@@ -937,25 +1189,43 @@ impl<R: Read + Seek> Reader<R> {
     pub fn seek_virtual(&mut self, voffset: u64) -> io::Result<()> {
         let address = voffset >> 16;
         let offset = (voffset & 0xffff) as usize;
-        let threads = self.pipeline.as_ref().map(|p| p.workers.len());
-        if let Some(mut p) = self.pipeline.take()
-            && let Some(inner) = p.stop_reader()
-        {
-            self.inner = Some(inner);
+        let threads = match self.lazy.take() {
+            Some(l) => l.threads,
+            None => self.pipeline.as_ref().map(|p| p.workers.len()),
+        };
+        self.seeks = self.seeks.saturating_add(1);
+        if self.seeks >= 2 && self.cache.is_none() {
+            self.cache = Some(BlockCache::new());
         }
-        // Reads after a seek come from this thread again.
-        self.inner
-            .as_mut()
-            .ok_or_else(|| io::Error::other("BGZF stream unavailable"))?
-            .seek(SeekFrom::Start(address))?;
+        if let Some(mut p) = self.pipeline.take() {
+            if let Some(c) = self.cache.as_mut() {
+                p.harvest(c);
+            }
+            if let Some(inner) = p.stop_reader() {
+                self.inner = Some(inner);
+            }
+        }
         self.htell = address;
         self.block_address = address;
         self.block_offset = 0;
         self.block_length = 0;
-        if let Some(n) = threads {
-            self.pipeline = Pipeline::new(n);
-            if let Some(p) = self.pipeline.as_mut() {
-                p.raw_pos = address;
+        if self.cache.is_some() {
+            // The stream moves when a block is not in the cache (`read_cached`).
+            self.lazy = Some(Lazy {
+                threads,
+                seek: |r, a| r.seek(SeekFrom::Start(a)).map(drop),
+            });
+        } else {
+            // Reads after a seek come from this thread again.
+            self.inner
+                .as_mut()
+                .ok_or_else(|| io::Error::other("BGZF stream unavailable"))?
+                .seek(SeekFrom::Start(address))?;
+            if let Some(n) = threads {
+                self.pipeline = Pipeline::new(n);
+                if let Some(p) = self.pipeline.as_mut() {
+                    p.raw_pos = address;
+                }
             }
         }
         if offset > 0 {
