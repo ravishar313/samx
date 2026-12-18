@@ -229,9 +229,20 @@ fn fetch_url_with_retry(
     url: &str,
     range: Option<&str>,
 ) -> io::Result<ureq::http::Response<ureq::Body>> {
-    for attempt in 0..=MAX_RETRIES {
+    let mut region_retried = false;
+    let mut attempt = 0;
+    loop {
         let (target, headers) = resolve_get(url)?;
         let mut req = agent().get(&target);
+        if url.starts_with("s3://") {
+            // S3 returns 301 + `x-amz-bucket-region` without a `Location` header; handle it
+            // directly instead of letting ureq error with `missing a location header`.
+            req = req
+                .config()
+                .max_redirects(0)
+                .max_redirects_will_error(false)
+                .build();
+        }
         if let Some(r) = range {
             req = req.header("Range", r);
         }
@@ -241,8 +252,23 @@ fn fetch_url_with_retry(
         match req.call() {
             Ok(resp) => {
                 let code = resp.status().as_u16();
+                if url.starts_with("s3://")
+                    && matches!(code, 301 | 400 | 403)
+                    && !region_retried
+                    && let Some(new_reg) = resp
+                        .headers()
+                        .get("x-amz-bucket-region")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    && s3::remember_bucket_region(url, new_reg)
+                {
+                    region_retried = true;
+                    continue;
+                }
                 if is_retryable_status(code) && attempt < MAX_RETRIES {
                     std::thread::sleep(Duration::from_millis(100u64 << attempt));
+                    attempt += 1;
                     continue;
                 }
                 return Ok(resp);
@@ -254,6 +280,7 @@ fn fetch_url_with_retry(
                 );
                 if retryable && attempt < MAX_RETRIES {
                     std::thread::sleep(Duration::from_millis(100u64 << attempt));
+                    attempt += 1;
                     continue;
                 }
                 return Err(io::Error::other(format!(
@@ -262,7 +289,6 @@ fn fetch_url_with_retry(
             }
         }
     }
-    unreachable!("retry loop always returns")
 }
 
 /// Download an entire remote URL into memory, failing if it exceeds `max_bytes`.

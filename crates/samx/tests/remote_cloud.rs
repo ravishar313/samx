@@ -135,6 +135,8 @@ fn serve(conn: &mut std::net::TcpStream, handler: &Handler, log: &Mutex<Vec<Reco
     let reason = match status {
         200 => "OK",
         206 => "Partial Content",
+        301 => "Moved Permanently",
+        400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
@@ -216,6 +218,8 @@ fn samx() -> Command {
         .env_remove("AWS_ACCESS_KEY_ID")
         .env_remove("AWS_SECRET_ACCESS_KEY")
         .env_remove("AWS_SESSION_TOKEN")
+        .env_remove("AWS_REGION")
+        .env_remove("AWS_DEFAULT_REGION")
         .env_remove("AWS_PROFILE")
         .env_remove("AWS_SHARED_CREDENTIALS_FILE")
         .env_remove("AWS_ENDPOINT_URL")
@@ -592,4 +596,86 @@ fn s3_gcs_htsget_and_core_readers() {
         run_ok(samx().args(["depth", "-r", "chr1:50-120", &http_bam])),
         exp_depth
     );
+
+    // 5. S3 cross-region auto-detection via 301 + x-amz-bucket-region (no AWS_REGION set).
+    let (b, bi) = (Arc::clone(&bam), Arc::clone(&bai));
+    let xr_srv = MockServer::start(Arc::new(move |req| {
+        let auth = req
+            .headers
+            .get("authorization")
+            .map(String::as_str)
+            .unwrap_or("");
+        let path = req
+            .target
+            .split_once('?')
+            .map_or(req.target.as_str(), |(p, _)| p);
+        let rng = req.headers.get("range").map(String::as_str);
+        if path == "/eu-bucket/denied.bam" {
+            return (
+                403,
+                vec![("x-amz-bucket-region".into(), "us-east-1".into())],
+                Vec::new(),
+            );
+        }
+        if !auth.contains("/eu-west-2/s3/aws4_request") {
+            return (
+                301,
+                vec![("x-amz-bucket-region".into(), "eu-west-2".into())],
+                Vec::new(),
+            );
+        }
+        if path == "/eu-bucket/sample.bam" {
+            range_response(&b, rng)
+        } else if path == "/eu-bucket/sample.bam.bai" {
+            range_response(&bi, rng)
+        } else {
+            (404, Vec::new(), Vec::new())
+        }
+    }));
+    assert_eq!(
+        run_ok(
+            samx()
+                .args([
+                    "view",
+                    "-h",
+                    "--no-PG",
+                    "s3://eu-bucket/sample.bam",
+                    "chr1:50-120",
+                ])
+                .env("AWS_ENDPOINT_URL", xr_srv.base())
+                .env("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE")
+                .env(
+                    "AWS_SECRET_ACCESS_KEY",
+                    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+                )
+        ),
+        exp_reg
+    );
+    let xr_log = xr_srv.take_log();
+    // First request tried default us-east-1 and got 301; subsequent requests (.bam + .bai) used eu-west-2.
+    assert!(
+        xr_log[0]
+            .headers
+            .get("authorization")
+            .is_some_and(|a| a.contains("/us-east-1/s3/aws4_request"))
+    );
+    assert!(
+        xr_log[1..]
+            .iter()
+            .all(|r| r.headers["authorization"].contains("/eu-west-2/s3/aws4_request"))
+    );
+
+    // Same-region 403 must not loop/retry.
+    let denied = samx()
+        .args(["view", "s3://eu-bucket/denied.bam"])
+        .env("AWS_ENDPOINT_URL", xr_srv.base())
+        .env("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE")
+        .env(
+            "AWS_SECRET_ACCESS_KEY",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        )
+        .output()
+        .unwrap();
+    assert!(!denied.status.success());
+    assert_eq!(xr_srv.take_log().len(), 1);
 }

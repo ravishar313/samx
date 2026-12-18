@@ -8,6 +8,7 @@
 //! 5. EC2 IMDSv2 (unless `AWS_EC2_METADATA_DISABLED` is truthy)
 //! 6. Unsigned request (public buckets)
 
+use std::collections::HashMap;
 use std::io;
 use std::io::Read;
 use std::path::PathBuf;
@@ -33,6 +34,7 @@ struct CachedCreds {
 }
 
 static METADATA_CACHE: OnceLock<Mutex<Option<CachedCreds>>> = OnceLock::new();
+static BUCKET_REGIONS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
 pub(super) fn parse_s3_url(url: &str) -> io::Result<(&str, &str, Option<&str>)> {
     let rest = url.strip_prefix("s3://").ok_or_else(|| {
@@ -52,10 +54,43 @@ pub(super) fn parse_s3_url(url: &str) -> io::Result<(&str, &str, Option<&str>)> 
     Ok((bucket, key, query))
 }
 
-fn region() -> String {
+fn region_for(bucket: &str) -> String {
+    if let Some(cache) = BUCKET_REGIONS.get()
+        && let Ok(guard) = cache.lock()
+        && let Some(r) = guard.get(bucket)
+    {
+        return r.clone();
+    }
     env_nonempty("AWS_REGION")
         .or_else(|| env_nonempty("AWS_DEFAULT_REGION"))
         .unwrap_or_else(|| "us-east-1".to_string())
+}
+
+/// Cache a bucket's region learned from S3's `x-amz-bucket-region` response header.
+/// Returns `true` only when the region is syntactically valid and differs from the region that
+/// would currently be selected for the bucket (avoiding redundant retries on genuine 403s).
+pub(super) fn remember_bucket_region(s3_url: &str, new_region: &str) -> bool {
+    if new_region.is_empty()
+        || new_region.len() > 64
+        || !new_region
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return false;
+    }
+    let Ok((bucket, _, _)) = parse_s3_url(s3_url) else {
+        return false;
+    };
+    if region_for(bucket) == new_region {
+        return false;
+    }
+    let cache = BUCKET_REGIONS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(bucket.to_string(), new_region.to_string());
+        true
+    } else {
+        false
+    }
 }
 
 fn host_header(https_url: &str) -> String {
@@ -411,7 +446,7 @@ fn resolve_credentials(region: &str) -> Option<Credentials> {
 
 pub(super) fn resolve_get(s3_url: &str) -> io::Result<(String, Vec<(String, String)>)> {
     let (bucket, key, query) = parse_s3_url(s3_url)?;
-    let reg = region();
+    let reg = region_for(bucket);
     let enc_bucket = percent_encode(bucket, true);
     let enc_key = percent_encode(key, false);
     let custom_ep =
