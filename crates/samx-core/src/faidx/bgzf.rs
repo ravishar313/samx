@@ -133,8 +133,7 @@ pub struct ByteReader {
 
 impl ByteReader {
     pub fn open(path: impl AsRef<std::path::Path>) -> io::Result<Self> {
-        let s = path.as_ref().to_string_lossy();
-        let mut f = crate::io::open_stream(&s)?;
+        let mut f = crate::io::open_stream(path)?;
         if f.is_dir()? {
             return Err(io::Error::other("Is a directory"));
         }

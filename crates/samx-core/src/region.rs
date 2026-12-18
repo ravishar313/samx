@@ -355,7 +355,7 @@ fn load_index_bytes(
         return Err(no_random_access());
     }
     let ip = find_index(path, second).ok_or_else(no_random_access)?;
-    crate::io::read_bytes(&ip.to_string_lossy(), max_bytes)
+    crate::io::read_bytes(&ip, max_bytes)
 }
 
 /// Record reader over a BGZF file indexed by virtual offsets: BAM, or BGZF SAM (htslib indexes
@@ -1669,7 +1669,7 @@ pub(crate) fn read_binning_index(path: &std::path::Path) -> io::Result<Box<dyn B
 /// [`read_binning_index`], keeping the index concrete for [`BamIndex::offsets`].
 fn read_bam_index(path: &std::path::Path) -> io::Result<BamIndex> {
     const MAX_INDEX_BYTES: u64 = 256 << 20;
-    let raw = crate::io::read_bytes(&path.to_string_lossy(), MAX_INDEX_BYTES)?;
+    let raw = crate::io::read_bytes(path, MAX_INDEX_BYTES)?;
     parse_bam_index(&raw, MAX_INDEX_BYTES)
 }
 

@@ -72,16 +72,17 @@ impl Seek for ByteStream {
 
 /// Open `path` as a local [`File`] or, when it is an `http://` or `https://` URL, as a buffered
 /// remote stream.
-pub fn open_stream(path: &str) -> io::Result<ByteStream> {
-    if crate::remote::is_url(path) {
+pub fn open_stream<P: AsRef<Path>>(path: P) -> io::Result<ByteStream> {
+    let path = path.as_ref();
+    if let Some(url) = path.to_str().filter(|s| crate::remote::is_url(s)) {
         #[cfg(feature = "remote")]
         return Ok(ByteStream::Remote(Box::new(
-            crate::remote::RemoteReader::open(path)?,
+            crate::remote::RemoteReader::open(url)?,
         )));
         #[cfg(not(feature = "remote"))]
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            format!("remote URLs require the `remote` Cargo feature: {path}"),
+            format!("remote URLs require the `remote` Cargo feature: {url}"),
         ));
     }
     Ok(ByteStream::Local(open_file(path)?))
@@ -89,9 +90,10 @@ pub fn open_stream(path: &str) -> io::Result<ByteStream> {
 
 /// Read an entire local file or `http(s)://` resource into memory, failing if it exceeds
 /// `max_bytes`.
-pub fn read_bytes(path: &str, max_bytes: u64) -> io::Result<Vec<u8>> {
-    if crate::remote::is_url(path) {
-        return crate::remote::read_bytes(path, max_bytes);
+pub fn read_bytes<P: AsRef<Path>>(path: P, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let path = path.as_ref();
+    if let Some(url) = path.to_str().filter(|s| crate::remote::is_url(s)) {
+        return crate::remote::read_bytes(url, max_bytes);
     }
     let mut data = Vec::new();
     open_file(path)?
@@ -100,7 +102,10 @@ pub fn read_bytes(path: &str, max_bytes: u64) -> io::Result<Vec<u8>> {
     if data.len() as u64 > max_bytes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("file exceeds maximum supported size ({max_bytes} bytes): {path}"),
+            format!(
+                "file exceeds maximum supported size ({max_bytes} bytes): {}",
+                path.display()
+            ),
         ));
     }
     Ok(data)

@@ -128,43 +128,56 @@ fn resolve_fasta_paths(path: &Path) -> (PathBuf, PathBuf) {
 /// local file). htslib's `ref##idx##fai` and `ref.fai` spellings and `http(s)://` URLs work too.
 pub(crate) fn open_fasta(path: &Path) -> io::Result<Fasta> {
     const MAX_INDEX_BYTES: u64 = 256 << 20;
-    let s = path.to_string_lossy();
-    let (fasta_str, fai_str, is_remote) = if let Some((f, i)) = s.split_once("##idx##") {
-        (f.to_string(), i.to_string(), crate::remote::is_url(f))
-    } else if crate::remote::is_url(&s) {
-        let base = s.split_once('?').map_or(&*s, |(b, _)| b);
+    let (fasta, fai, is_remote) = if let Some(s) = path.to_str()
+        && let Some((f, i)) = s.split_once("##idx##")
+        && crate::remote::is_url(f)
+    {
+        (PathBuf::from(f), PathBuf::from(i), true)
+    } else if let Some(s) = path.to_str()
+        && crate::remote::is_url(s)
+    {
+        let base = s.split_once('?').map_or(s, |(b, _)| b);
         if base.ends_with(".fai") {
-            let f = s.strip_suffix(".fai").unwrap_or(&s).to_string();
-            (f, s.into_owned(), true)
+            let f = s.strip_suffix(".fai").unwrap_or(s);
+            (PathBuf::from(f), PathBuf::from(s), true)
         } else {
-            let fai = crate::remote::append_ext(&s, ".fai");
-            (s.into_owned(), fai, true)
+            (
+                PathBuf::from(s),
+                PathBuf::from(crate::remote::append_ext(s, ".fai")),
+                true,
+            )
         }
     } else {
         let (f, i) = resolve_fasta_paths(path);
-        (
-            f.to_string_lossy().into_owned(),
-            i.to_string_lossy().into_owned(),
-            false,
-        )
+        (f, i, false)
     };
-    let index = if is_remote || Path::new(&fai_str).is_file() {
-        let raw = crate::io::read_bytes(&fai_str, MAX_INDEX_BYTES)?;
+    let index = if is_remote || fai.is_file() {
+        let raw = crate::io::read_bytes(&fai, MAX_INDEX_BYTES)?;
         fasta::fai::io::Reader::new(io::Cursor::new(&raw)).read_index()?
     } else {
-        fasta::fs::index(Path::new(&fasta_str))?
+        fasta::fs::index(&fasta)?
     };
-    let stream = crate::io::open_stream(&fasta_str)?;
-    let path_no_query = fasta_str
-        .split_once('?')
-        .map_or(fasta_str.as_str(), |(b, _)| b);
-    let reader = if path_no_query.ends_with(".gz") || path_no_query.ends_with(".bgz") {
-        let gzi_str = if is_remote {
-            crate::remote::append_ext(&fasta_str, ".gzi")
+    let stream = crate::io::open_stream(&fasta)?;
+    let is_gz = if is_remote {
+        let s = fasta.to_str().unwrap_or("");
+        let base = s.split_once('?').map_or(s, |(b, _)| b);
+        base.ends_with(".gz") || base.ends_with(".bgz")
+    } else {
+        let s = fasta.to_string_lossy();
+        s.ends_with(".gz") || s.ends_with(".bgz")
+    };
+    let reader = if is_gz {
+        let gzi = if is_remote {
+            PathBuf::from(crate::remote::append_ext(
+                fasta.to_str().unwrap_or(""),
+                ".gzi",
+            ))
         } else {
-            format!("{fasta_str}.gzi")
+            let mut g = fasta.as_os_str().to_owned();
+            g.push(".gzi");
+            PathBuf::from(g)
         };
-        let gzi_raw = crate::io::read_bytes(&gzi_str, MAX_INDEX_BYTES)?;
+        let gzi_raw = crate::io::read_bytes(&gzi, MAX_INDEX_BYTES)?;
         let gzi = bgzf::gzi::io::Reader::new(io::Cursor::new(&gzi_raw)).read_index()?;
         fasta::io::BufReader::Bgzf(bgzf::io::IndexedReader::new(stream, gzi))
     } else {
