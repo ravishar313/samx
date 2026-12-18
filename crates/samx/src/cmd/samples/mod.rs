@@ -68,7 +68,8 @@ fn load_dictionary(p: &mut Params, filename: &str) -> bool {
                 .index
                 .entries
                 .iter()
-                .map(|e| (e.name.clone(), e.len))
+                .enumerate()
+                .map(|(i, e)| (fa.index.name(i).to_vec(), e.len))
                 .collect();
             p.refs.push(Reference {
                 filename: filename.to_string(),

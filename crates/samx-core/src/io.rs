@@ -224,6 +224,74 @@ pub enum Format {
 
 type Input = Box<dyn BufRead>;
 
+/// Run independent SAM conversion jobs, recycling two batches per worker. `fill`
+/// submits one final batch on false; `deliver` can stop further reads on false,
+/// but still receives any outstanding batches in order (for reader resumption).
+pub fn ordered_batches<B: Default + Send, W: FnMut(&mut B)>(
+    threads: usize,
+    init: impl Fn() -> W + Sync,
+    mut fill: impl FnMut(&mut B) -> bool,
+    mut deliver: impl FnMut(&mut B) -> io::Result<bool>,
+) -> io::Result<()> {
+    use std::sync::mpsc::sync_channel;
+
+    if threads <= 1 {
+        let mut batch = B::default();
+        let mut work = init();
+        loop {
+            let more = fill(&mut batch);
+            work(&mut batch);
+            if !deliver(&mut batch)? || !more {
+                return Ok(());
+            }
+        }
+    }
+    let workers = threads.min(16);
+    std::thread::scope(|scope| {
+        let mut lanes = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let (submit, jobs) = sync_channel::<B>(2);
+            let (done, results) = sync_channel(2);
+            let init = &init;
+            std::thread::Builder::new().spawn_scoped(scope, move || {
+                let mut work = init();
+                for mut batch in jobs {
+                    work(&mut batch);
+                    if done.send(batch).is_err() {
+                        break;
+                    }
+                }
+            })?;
+            lanes.push((submit, results));
+        }
+        let mut more = true;
+        let mut pending = 0usize;
+        for (submit, _) in lanes.iter().cycle().take(2 * workers) {
+            let mut batch = B::default();
+            more = fill(&mut batch);
+            submit.send(batch).expect("SAM worker stopped");
+            pending += 1;
+            if !more {
+                break;
+            }
+        }
+        for (submit, results) in lanes.iter().cycle() {
+            let mut batch = results.recv().expect("SAM worker stopped");
+            if deliver(&mut batch)? && more {
+                more = fill(&mut batch);
+                submit.send(batch).expect("SAM worker stopped");
+            } else {
+                more = false;
+                pending -= 1;
+                if pending == 0 {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
 enum Inner {
     Sam(sam::io::Reader<Input>),
     SamGz(sam::io::Reader<BgzfReader<Input>>),
@@ -673,6 +741,7 @@ impl AlignmentReader {
     /// (always core-only decoding, whatever the reader's `minimal`: no names, bases,
     /// qualities, tags or CIGARs, and no reference). `f` returns `Ok(false)` to stop. `None` when the input is
     /// not CRAM, else whether every record was visited.
+    #[inline]
     pub fn for_each_cram_core<F>(
         &mut self,
         header: &sam::Header,
@@ -681,6 +750,14 @@ impl AlignmentReader {
     where
         F: FnMut(i32, i32, u16, u8) -> io::Result<bool>,
     {
+        self.for_each_cram_core_dyn(header, &mut f)
+    }
+
+    fn for_each_cram_core_dyn(
+        &mut self,
+        header: &sam::Header,
+        f: &mut dyn FnMut(i32, i32, u16, u8) -> io::Result<bool>,
+    ) -> io::Result<Option<bool>> {
         use sam::alignment::Record as _;
 
         let Inner::Cram(r) = &mut self.inner else {
@@ -715,6 +792,7 @@ impl AlignmentReader {
     /// Every CRAM record in file order as a raw BAM record (see [`crate::raw::cram`]). `f`
     /// returns `Ok(false)` to stop. `None` when the input is not CRAM, else whether every
     /// record was visited.
+    #[inline]
     pub fn for_each_raw_cram<F>(
         &mut self,
         header: &sam::Header,
@@ -723,6 +801,14 @@ impl AlignmentReader {
     where
         F: FnMut(&[u8]) -> io::Result<bool>,
     {
+        self.for_each_raw_cram_dyn(header, &mut f)
+    }
+
+    pub(crate) fn for_each_raw_cram_dyn(
+        &mut self,
+        header: &sam::Header,
+        f: &mut dyn FnMut(&[u8]) -> io::Result<bool>,
+    ) -> io::Result<Option<bool>> {
         let Inner::Cram(r) = &mut self.inner else {
             return Ok(None);
         };
@@ -792,10 +878,19 @@ impl AlignmentReader {
     /// takes handed over as the raw BAM record noodles' BAM writer would make of it
     /// ([`SamRecord::Raw`]); every other line is read exactly as `for_each_record` reads it
     /// ([`SamRecord::Buf`]). `Ok(false)` (nothing read) for other formats.
+    #[inline]
     pub fn for_each_sam<F>(&mut self, header: &sam::Header, mut f: F) -> io::Result<bool>
     where
         F: FnMut(SamRecord<'_>) -> io::Result<bool>,
     {
+        self.for_each_sam_dyn(header, &mut f)
+    }
+
+    fn for_each_sam_dyn(
+        &mut self,
+        header: &sam::Header,
+        f: &mut dyn FnMut(SamRecord<'_>) -> io::Result<bool>,
+    ) -> io::Result<bool> {
         let body: &mut dyn BufRead = match &mut self.inner {
             Inner::Sam(r) => r.get_mut(),
             Inner::SamGz(r) => r.get_mut(),
@@ -815,6 +910,63 @@ impl AlignmentReader {
             }
             f(r)
         };
+        if self.threads > 1 {
+            use crate::samfast::{Batch, SamFast};
+
+            let mut rb = RecordBuf::default();
+            let mut record = Vec::new();
+            let mut stopped = false;
+            let mut unread = Vec::new();
+            let mut deferred = None;
+            ordered_batches(
+                self.threads,
+                || {
+                    let mut fast =
+                        SamFast::new(header.reference_sequences().keys().map(|n| &n[..]));
+                    let mut scratch = Vec::new();
+                    move |batch: &mut Batch| batch.encode(&mut fast, &mut scratch)
+                },
+                |batch| batch.fill(body),
+                |batch| {
+                    let (mut start, mut offset) = (0, 0);
+                    for &(end, next) in &batch.ends {
+                        if stopped {
+                            break;
+                        }
+                        *lineno += 1;
+                        let go = if next > offset {
+                            record.clear();
+                            record.extend_from_slice(&batch.raw[offset..next]);
+                            f(SamRecord::Raw(&mut record))?
+                        } else {
+                            sam_fallback(&batch.text[start..end], header, *lineno, &mut rb, &mut f)?
+                        };
+                        stopped = !go;
+                        (start, offset) = (end, next);
+                    }
+                    if stopped {
+                        unread.extend_from_slice(&batch.text[start..]);
+                        if batch.error.is_some() {
+                            deferred = batch.error.take();
+                        }
+                    } else if let Some(err) = batch.error.take() {
+                        return Err(err);
+                    }
+                    Ok(!stopped)
+                },
+            )?;
+            if !unread.is_empty() || deferred.is_some() {
+                let empty = Inner::Sam(sam::io::Reader::new(Box::new(io::empty())));
+                let rest: Input = match std::mem::replace(&mut self.inner, empty) {
+                    Inner::Sam(reader) => reader.into_inner(),
+                    Inner::SamGz(reader) => Box::new(reader.into_inner()),
+                    _ => unreachable!(),
+                };
+                let prefix = io::Cursor::new(unread).chain(BufReader::new(DeferredError(deferred)));
+                self.inner = Inner::Sam(sam::io::Reader::new(Box::new(prefix.chain(rest))));
+            }
+            return Ok(true);
+        }
         let mut fast =
             crate::samfast::SamFast::new(header.reference_sequences().keys().map(|n| &n[..]));
         let (mut line, mut raw, mut rb) = (Vec::new(), Vec::new(), RecordBuf::default());
@@ -824,15 +976,7 @@ impl AlignmentReader {
             if fast.encode(text, raw) {
                 return f(SamRecord::Raw(raw));
             }
-            let mut r = sam::io::Reader::new(line);
-            let n = r
-                .read_record_buf(header, &mut rb)
-                .map_err(|e| sam::samx_log::read1_failed(e, *lineno))?;
-            if n == 0 {
-                return Ok(false);
-            }
-            normalize_sam_sequence(&mut rb);
-            f(SamRecord::Buf(&rb))
+            sam_fallback(line, header, *lineno, &mut rb, &mut f)
         };
         loop {
             let buf = body.fill_buf()?;
@@ -861,10 +1005,19 @@ impl AlignmentReader {
     }
 
     /// Visit every record in file order. `f` returns `Ok(false)` to stop early.
+    #[inline]
     pub fn for_each_record<F>(&mut self, header: &sam::Header, mut f: F) -> io::Result<()>
     where
         F: FnMut(&RecordBuf) -> io::Result<bool>,
     {
+        self.for_each_record_dyn(header, &mut f)
+    }
+
+    pub(crate) fn for_each_record_dyn(
+        &mut self,
+        header: &sam::Header,
+        f: &mut dyn FnMut(&RecordBuf) -> io::Result<bool>,
+    ) -> io::Result<()> {
         let mut record = RecordBuf::default();
         let lineno = &mut self.sam_lines;
         let filter = match self.inner {
@@ -985,6 +1138,33 @@ fn header_failed() -> io::Error {
 fn count_lines(text: &[u8]) -> u64 {
     let n = memchr::memchr_iter(b'\n', text).count() as u64;
     n + u64::from(!text.is_empty() && !text.ends_with(b"\n"))
+}
+
+struct DeferredError(Option<io::Error>);
+
+impl Read for DeferredError {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        self.0.take().map_or(Ok(0), Err)
+    }
+}
+
+#[inline]
+fn sam_fallback(
+    line: &[u8],
+    header: &sam::Header,
+    lineno: u64,
+    record: &mut RecordBuf,
+    visit: &mut impl FnMut(SamRecord<'_>) -> io::Result<bool>,
+) -> io::Result<bool> {
+    let mut reader = sam::io::Reader::new(line);
+    let n = reader
+        .read_record_buf(header, record)
+        .map_err(|err| sam::samx_log::read1_failed(err, lineno))?;
+    if n == 0 {
+        return Ok(false);
+    }
+    normalize_sam_sequence(record);
+    visit(SamRecord::Buf(record))
 }
 
 /// A SAM record from [`AlignmentReader::for_each_sam`].
@@ -1297,6 +1477,14 @@ impl AlignmentWriter {
             .and_then(|()| self.push_index(header, &enc.get_ref()[4..]));
         self.enc = enc;
         r
+    }
+
+    /// Direct output for complete, preformatted SAM lines without BGZF or index state.
+    pub fn plain_sam_mut(&mut self) -> Option<&mut dyn Write> {
+        match &mut self.sink {
+            Sink::Sam(TextOut::Plain(writer)) if self.index.is_none() => Some(writer.as_mut()),
+            _ => None,
+        }
     }
 
     /// Write a raw record (see [`crate::raw`]): BAM copies the bytes (`bam_write1`), SAM formats

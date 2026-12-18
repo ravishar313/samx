@@ -88,12 +88,146 @@ pub fn push_seq(rec: &[u8], out: &mut Vec<u8>) {
     let seq = &rec[seq_at..seq_at + l_seq.div_ceil(2)];
     let start = out.len();
     out.resize(start + l_seq, 0);
-    let (pairs, rest) = out[start..].as_chunks_mut::<2>();
+    expand_seq(seq, &mut out[start..]);
+}
+
+#[inline]
+fn expand_seq(seq: &[u8], dest: &mut [u8]) {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    let (seq, dest) = if dest.len() >= 32 && simd::enabled() {
+        let count = dest.len() / 32 * 32;
+        let (packed, seq) = seq.split_at(count / 2);
+        let (blocks, dest) = dest.split_at_mut(count);
+        // SAFETY: checked the CPU feature; every block has exactly 16 packed bytes.
+        unsafe { simd::seq(packed, blocks) };
+        (seq, dest)
+    } else {
+        (seq, dest)
+    };
+    let (pairs, rest) = dest.as_chunks_mut::<2>();
     for (d, &b) in pairs.iter_mut().zip(seq) {
         *d = NT16_PAIRS[b as usize];
     }
     if let [last] = rest {
-        *last = NT16[(seq[l_seq / 2] >> 4) as usize];
+        *last = NT16[(seq[pairs.len()] >> 4) as usize];
+    }
+}
+
+#[inline]
+fn push_qual(qual: &[u8], out: &mut Vec<u8>) {
+    if qual.first() == Some(&0xff) {
+        out.push(b'*');
+        return;
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    let qual = if qual.len() >= 32 && simd::enabled() {
+        let (blocks, tail) = qual.split_at(qual.len() / 32 * 32);
+        let start = out.len();
+        out.resize(start + blocks.len(), 0);
+        // SAFETY: checked the CPU feature; input and output have equal lengths.
+        unsafe { simd::qual(blocks, &mut out[start..]) };
+        tail
+    } else {
+        qual
+    };
+    out.extend(qual.iter().map(|&q| q.wrapping_add(33)));
+}
+
+#[cfg(target_arch = "x86_64")]
+mod simd {
+    use std::arch::x86_64::*;
+
+    #[inline]
+    pub(super) fn enabled() -> bool {
+        is_x86_feature_detected!("avx2")
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn seq(packed: &[u8], dest: &mut [u8]) {
+        // SAFETY: the table is 16 bytes; unaligned loads and stores use full array chunks.
+        unsafe {
+            let table = _mm256_broadcastsi128_si256(_mm_loadu_si128(super::NT16.as_ptr().cast()));
+            let mask = _mm_set1_epi8(15);
+            for (src, dst) in packed
+                .as_chunks::<16>()
+                .0
+                .iter()
+                .zip(dest.as_chunks_mut::<32>().0)
+            {
+                let bytes = _mm_loadu_si128(src.as_ptr().cast());
+                let high = _mm_and_si128(_mm_srli_epi16::<4>(bytes), mask);
+                let low = _mm_and_si128(bytes, mask);
+                let indices =
+                    _mm256_set_m128i(_mm_unpackhi_epi8(high, low), _mm_unpacklo_epi8(high, low));
+                _mm256_storeu_si256(dst.as_mut_ptr().cast(), _mm256_shuffle_epi8(table, indices));
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn qual(qual: &[u8], dest: &mut [u8]) {
+        for (src, dst) in qual
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .zip(dest.as_chunks_mut::<32>().0)
+        {
+            // SAFETY: each array spans a full unaligned 256-bit vector.
+            unsafe {
+                let bytes = _mm256_loadu_si256(src.as_ptr().cast());
+                _mm256_storeu_si256(
+                    dst.as_mut_ptr().cast(),
+                    _mm256_add_epi8(bytes, _mm256_set1_epi8(33)),
+                );
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod simd {
+    use std::arch::aarch64::*;
+
+    #[inline]
+    pub(super) fn enabled() -> bool {
+        std::arch::is_aarch64_feature_detected!("neon")
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn seq(packed: &[u8], dest: &mut [u8]) {
+        // SAFETY: loads read 16-byte arrays; the two interleaved stores fill 32 bytes.
+        unsafe {
+            let table = vld1q_u8(super::NT16.as_ptr());
+            for (src, dst) in packed
+                .as_chunks::<16>()
+                .0
+                .iter()
+                .zip(dest.as_chunks_mut::<32>().0)
+            {
+                let bytes = vld1q_u8(src.as_ptr());
+                let high = vqtbl1q_u8(table, vshrq_n_u8::<4>(bytes));
+                let low = vqtbl1q_u8(table, vandq_u8(bytes, vdupq_n_u8(15)));
+                vst2q_u8(dst.as_mut_ptr(), uint8x16x2_t(high, low));
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn qual(qual: &[u8], dest: &mut [u8]) {
+        for (src, dst) in qual
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .zip(dest.as_chunks_mut::<16>().0)
+        {
+            // SAFETY: each array spans a full 128-bit vector.
+            unsafe {
+                vst1q_u8(
+                    dst.as_mut_ptr(),
+                    vaddq_u8(vld1q_u8(src.as_ptr()), vdupq_n_u8(33)),
+                );
+            }
+        }
     }
 }
 
@@ -110,6 +244,25 @@ fn bad_aux(rec: &[u8]) -> io::Error {
 /// Append one SAM line (with `\n`) for the raw record `rec` (the bytes after `block_size`, as
 /// `from_bam_block` leaves them). `names` are the reference names by id.
 pub fn format_record<N: AsRef<[u8]>>(names: &[N], rec: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+    format_inner(names, rec, out, bad_aux)
+}
+
+/// Speculative formatting only. On failure replay with `format_record` in input order
+/// so diagnostics cannot race ahead of earlier read or write errors.
+pub fn try_format_record<N: AsRef<[u8]>>(
+    names: &[N],
+    rec: &[u8],
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    format_inner(names, rec, out, |_| io::ErrorKind::InvalidData.into())
+}
+
+fn format_inner<N: AsRef<[u8]>>(
+    names: &[N],
+    rec: &[u8],
+    out: &mut Vec<u8>,
+    bad_aux: impl Fn(&[u8]) -> io::Error,
+) -> io::Result<()> {
     let l_read_name = rec.l_read_name();
     // `l_qname - 1 - l_extranul` bytes: htslib's `l_extranul` is only its own alignment
     // padding, so this is the stored name without its last byte (NULs before it are printed).
@@ -166,12 +319,7 @@ pub fn format_record<N: AsRef<[u8]>>(names: &[N], rec: &[u8], out: &mut Vec<u8>)
         out.reserve(2 * l_seq + 2);
         push_seq(rec, out);
         out.push(b'\t');
-        let qual = &rec[qual_at..qual_at + l_seq];
-        if qual[0] == 0xff {
-            out.push(b'*');
-        } else {
-            out.extend(qual.iter().map(|&q| q.wrapping_add(33)));
-        }
+        push_qual(&rec[qual_at..qual_at + l_seq], out);
     } else {
         out.extend_from_slice(b"*\t*");
     }
@@ -313,6 +461,41 @@ pub fn format_aux1(aux: &[u8], s: usize, out: &mut Vec<u8>) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn seq_and_qual_match_scalar() {
+        for len in 0..=67usize {
+            let packed: Vec<_> = (0..len.div_ceil(2)).map(|i| (i * 29 + 7) as u8).collect();
+            let expected: Vec<_> = packed
+                .iter()
+                .flat_map(|&b| {
+                    [
+                        super::NT16[usize::from(b >> 4)],
+                        super::NT16[usize::from(b & 15)],
+                    ]
+                })
+                .take(len)
+                .collect();
+            let mut out = vec![0; len];
+            super::expand_seq(&packed, &mut out);
+            assert_eq!(out, expected, "SEQ length {len}");
+
+            let mut qual: Vec<_> = (0..len).map(|i| (i * 17) as u8).collect();
+            out.clear();
+            super::push_qual(&qual, &mut out);
+            assert!(
+                out.iter()
+                    .copied()
+                    .eq(qual.iter().map(|q| q.wrapping_add(33)))
+            );
+            if len > 0 {
+                qual[0] = 0xff;
+                out.clear();
+                super::push_qual(&qual, &mut out);
+                assert_eq!(out, b"*");
+            }
+        }
+    }
+
     #[test]
     fn push_u64_matches_display() {
         let mut values: Vec<u64> = (0..100_000).collect();

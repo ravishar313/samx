@@ -17,9 +17,11 @@ rust-version = "1.91.0"
 lto = "thin"
 codegen-units = 1
 
-# Release binaries (cargo-dist): same LTO/codegen-units as release, plus symbol stripping.
+# Release binaries (cargo-dist): fat LTO, abort on panic, and symbol stripping.
 [profile.dist]
 inherits = "release"
+lto = "fat"
+panic = "abort"
 strip = true
 
 [workspace.dependencies]

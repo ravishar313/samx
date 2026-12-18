@@ -821,8 +821,14 @@ impl Reader<'_> {
         let r = rf.as_deref().map(Vec::as_slice);
         let (conf, flag) = (self.conf, self.realn_flag);
         samx_core::threads::chunked(&mut cands, &mut self.baqs, |chunk, baq| {
+            // BAQ for the whole chunk first: reads of one shape share a SIMD kernel.
+            if let Some(rs) = r
+                && conf.flag & REALN != 0
+            {
+                baq.realn_batch(chunk.iter_mut().map(|(b, _)| (b, rs)), flag);
+            }
             for (b, keep) in chunk {
-                *keep = finish(conf, flag, baq, b, r);
+                *keep = after_baq(conf, b, r);
             }
         });
         let mut cands = cands.into_iter();
@@ -926,18 +932,26 @@ impl Reader<'_> {
 /// the record. Depends only on the record and the reference, so it can run on any thread.
 #[inline(always)]
 fn finish(conf: &Conf, realn_flag: i32, baq: &mut Baq, b: &mut Bam, rf: Option<&[u8]>) -> bool {
-    if let Some(r) = rf {
-        if conf.flag & REALN != 0 {
-            baq.realn(b, r, realn_flag);
+    if let Some(r) = rf
+        && conf.flag & REALN != 0
+    {
+        baq.realn(b, r, realn_flag);
+    }
+    after_baq(conf, b, rf)
+}
+
+/// [`finish`] after BAQ: `-C` and the MAPQ and orphan filters.
+#[inline(always)]
+fn after_baq(conf: &Conf, b: &mut Bam, rf: Option<&[u8]>) -> bool {
+    if let Some(r) = rf
+        && conf.cap_q > 10
+    {
+        let q = baq::cap_mapq(b, r, conf.cap_q);
+        if q < 0 {
+            return false;
         }
-        if conf.cap_q > 10 {
-            let q = baq::cap_mapq(b, r, conf.cap_q);
-            if q < 0 {
-                return false;
-            }
-            if i32::from(b.mapq()) > q {
-                b.set_mapq(q as u8);
-            }
+        if i32::from(b.mapq()) > q {
+            b.set_mapq(q as u8);
         }
     }
     if i32::from(b.mapq()) < conf.min_mq {

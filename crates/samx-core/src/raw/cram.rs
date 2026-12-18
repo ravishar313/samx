@@ -369,6 +369,7 @@ pub(crate) struct Threads<'a> {
 /// [`crate::io::AlignmentReader::for_each_raw_cram`] with containers decoded on worker
 /// threads.
 #[allow(clippy::too_many_arguments)]
+#[inline]
 pub(crate) fn for_each_threaded<R, F>(
     reader: &mut cram::io::Reader<R>,
     header: &sam::Header,
@@ -408,12 +409,13 @@ where
 /// `f` in container order, so what `f` sees and the error returned are those of the sequential
 /// loop: a container's decode error comes after its records decoded before it, and a read error
 /// after every container before it. Reading runs a few containers ahead of `f`.
+#[inline]
 pub(crate) fn for_each_threaded_with<Q, N, P, K, F>(
     t: &Threads<'_>,
-    next: N,
+    mut next: N,
     pre: &P,
     post: &K,
-    f: F,
+    mut f: F,
 ) -> io::Result<bool>
 where
     Q: Send,
@@ -422,6 +424,19 @@ where
     K: Fn(&Q, &[u8]) -> bool + Sync,
     F: FnMut(&[u8]) -> io::Result<bool>,
 {
+    for_each_threaded_with_dyn(t, &mut next, pre, post, &mut f)
+}
+
+type NextContainer<'a, Q> =
+    dyn FnMut(&mut cram::io::reader::Container) -> io::Result<Option<Q>> + 'a;
+
+pub(crate) fn for_each_threaded_with_dyn<Q: Send>(
+    t: &Threads<'_>,
+    next: &mut NextContainer<'_, Q>,
+    pre: &(dyn Fn(&Q, &cram::Record<'_>) -> bool + Sync),
+    post: &(dyn Fn(&Q, &[u8]) -> bool + Sync),
+    f: &mut dyn FnMut(&[u8]) -> io::Result<bool>,
+) -> io::Result<bool> {
     let (job_tx, job_rx) = mpsc::channel::<(usize, cram::io::reader::Container, Q)>();
     let (done_tx, done_rx) = mpsc::channel();
     let job_rx = Mutex::new(job_rx);
@@ -513,17 +528,13 @@ type Job<Q> = (usize, cram::io::reader::Container, Q);
 
 /// The reading and in-order side of [`for_each_threaded_with`]: at most `ahead` containers are
 /// being decoded at once.
-fn run_in_order<Q, N, F>(
-    mut next_container: N,
+fn run_in_order<Q>(
+    next_container: &mut NextContainer<'_, Q>,
     job_tx: &mpsc::Sender<Job<Q>>,
     done_rx: &mpsc::Receiver<(usize, cram::io::reader::Container, Batch)>,
     ahead: usize,
-    mut f: F,
-) -> io::Result<bool>
-where
-    N: FnMut(&mut cram::io::reader::Container) -> io::Result<Option<Q>>,
-    F: FnMut(&[u8]) -> io::Result<bool>,
-{
+    f: &mut dyn FnMut(&[u8]) -> io::Result<bool>,
+) -> io::Result<bool> {
     let mut spare: Vec<cram::io::reader::Container> = Vec::new();
     let mut ready = BTreeMap::new();
     let (mut sent, mut next) = (0, 0);

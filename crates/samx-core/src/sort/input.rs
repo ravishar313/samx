@@ -216,10 +216,21 @@ impl Input {
 
     /// Call `f` with every record in written form, in file order. `f`'s error stops reading and
     /// is returned as `Err(Ok(e))`; a read failure is `Err(Err(_))`.
+    #[inline]
     pub fn for_each<E, F>(&mut self, header: &Header, mut f: F) -> Result<(), Result<E, ReadError>>
     where
         F: FnMut(&mut Vec<u8>) -> Result<(), E>,
     {
+        let mut error = None;
+        let result = self.for_each_dyn(header, &mut |rec| f(rec).map_err(|err| error = Some(err)));
+        result.map_err(|failure| failure.map(|()| error.expect("visitor returned an error")))
+    }
+
+    fn for_each_dyn(
+        &mut self,
+        header: &Header,
+        visit: &mut dyn FnMut(&mut Vec<u8>) -> Result<(), ()>,
+    ) -> Result<(), Result<(), ReadError>> {
         let n_targets = self.n_targets;
         // `sam_read1`'s filter, on the record as htslib holds it (FASTA/FASTQ are not filtered).
         let filter = match &self.inner {
@@ -230,7 +241,7 @@ impl Input {
             }
             _ => self.filter.clone(),
         };
-        let mut f = move |rec: &mut Vec<u8>| -> Result<(), Result<E, ReadError>> {
+        let mut f = move |rec: &mut Vec<u8>| -> Result<(), Result<(), ReadError>> {
             if let Some(flt) = &filter {
                 match flt.keep_raw(rec) {
                     Ok(true) => {}
@@ -239,7 +250,7 @@ impl Input {
                     Err(_) => return Err(Err(ReadError(String::new()))),
                 }
             }
-            f(rec).map_err(Ok)
+            visit(rec).map_err(Ok)
         };
         match &mut self.inner {
             Inner::Bam(r) => {
@@ -264,7 +275,7 @@ impl Input {
                 // the same bytes as the RecordBuf + MD/NM + BAM encoder path below.
                 let parsed = header.parsed().clone();
                 let mut rec = Vec::new();
-                let mut stop: Option<Result<E, ReadError>> = None;
+                let mut stop = None;
                 let res = reader.for_each_raw_cram(&parsed, |raw| {
                     rec.clear();
                     rec.extend_from_slice(raw);
@@ -291,7 +302,7 @@ impl Input {
                 let parsed = header.parsed().clone();
                 let mut w = bam::io::Writer::from(Vec::new());
                 let mut buf = Vec::new();
-                let mut stop: Option<Result<E, ReadError>> = None;
+                let mut stop = None;
                 let res = reader.for_each_sam(&parsed, |item| {
                     use noodles::sam::alignment::io::Write as _;
                     let rec: &mut Vec<u8> = match item {
@@ -340,7 +351,7 @@ impl Input {
                 let parsed = header.parsed().clone();
                 let mut w = bam::io::Writer::from(Vec::new());
                 let mut rec = Vec::new();
-                let mut stop: Option<Result<E, ReadError>> = None;
+                let mut stop = None;
                 let res = reader.for_each_record(&parsed, |rb| {
                     use noodles::sam::alignment::io::Write as _;
                     let normalized;

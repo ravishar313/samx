@@ -7,7 +7,7 @@
 //! * [`compress`] writes BGZF the way `bgzf_write` + `bgzf_close` do in a single thread with
 //!   htslib's default level (6, which htslib maps to libdeflate level 7).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, BufRead, Read, Seek, SeekFrom};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -611,6 +611,244 @@ impl<R> Drop for Pipeline<R> {
         for w in self.workers.drain(..) {
             let _ = w.join();
         }
+    }
+}
+
+/// One block (or the end of the stream) as [`RawBlockReader`] delivers it.
+enum RawItem {
+    /// The raw compressed block and its inflated content.
+    Block(Vec<u8>, Vec<u8>),
+    /// A block with no content (an EOF marker); skipped.
+    Empty,
+    Eof,
+    Err(io::Error),
+}
+
+/// Work for an inflate thread of [`RawBlockReader`]: one raw block, or how the stream ended.
+struct RawJob {
+    seq: u64,
+    address: u64,
+    raw: Vec<u8>,
+    end: Option<RawItem>,
+}
+
+struct RawDone {
+    seq: u64,
+    item: RawItem,
+}
+
+enum RawMode<R> {
+    Sync {
+        inner: R,
+        address: u64,
+        decomp: Decompressor,
+    },
+    Par {
+        results: mpsc::Receiver<RawDone>,
+        held: BTreeMap<u64, RawItem>,
+        next: u64,
+    },
+}
+
+/// Sequential BGZF block reader that hands out each block both as stored (header and footer
+/// included, ready to be copied to another BGZF stream) and inflated. Headers, lengths and CRC32
+/// are checked as [`Reader`] does, with the same errors; empty blocks are skipped. With threads,
+/// a thread reads the raw blocks and a pool inflates them, and blocks come back in file order.
+pub struct RawBlockReader<R> {
+    mode: RawMode<R>,
+    done: bool,
+}
+
+impl<R: Read> RawBlockReader<R> {
+    /// Read the blocks of `inner`, positioned at compressed offset `address`, on this thread.
+    pub fn new(inner: R, address: u64) -> Self {
+        Self {
+            mode: RawMode::Sync {
+                inner,
+                address,
+                decomp: Decompressor::new(),
+            },
+            done: false,
+        }
+    }
+
+    /// The next non-empty block as `(raw, inflated)`; `None` at the end of the stream (and after
+    /// an error was returned).
+    pub fn next_block(&mut self) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> {
+        if self.done {
+            return Ok(None);
+        }
+        let r = match &mut self.mode {
+            RawMode::Sync {
+                inner,
+                address,
+                decomp,
+            } => Self::next_sync(inner, address, decomp),
+            RawMode::Par {
+                results,
+                held,
+                next,
+            } => loop {
+                if let Some(item) = held.remove(&*next) {
+                    *next += 1;
+                    match item {
+                        RawItem::Empty => continue,
+                        RawItem::Block(raw, data) => break Ok(Some((raw, data))),
+                        RawItem::Eof => break Ok(None),
+                        RawItem::Err(e) => break Err(e),
+                    }
+                }
+                match results.recv() {
+                    Ok(d) => {
+                        held.insert(d.seq, d.item);
+                    }
+                    Err(_) => break Err(io::Error::other("BGZF read threads stopped")),
+                }
+            },
+        };
+        if !matches!(r, Ok(Some(_))) {
+            self.done = true;
+        }
+        r
+    }
+
+    fn next_sync(
+        inner: &mut R,
+        address: &mut u64,
+        decomp: &mut Decompressor,
+    ) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> {
+        loop {
+            let mut raw = vec![0u8; MAX_BLOCK_SIZE];
+            let n = read_raw_block(inner, *address, &mut raw)?;
+            if n == 0 {
+                return Ok(None);
+            }
+            raw.truncate(n);
+            let mut data = vec![0u8; MAX_BLOCK_SIZE];
+            let len = inflate_block(decomp, &raw, &mut data, *address)?;
+            *address += n as u64;
+            if len == 0 {
+                continue;
+            }
+            data.truncate(len);
+            return Ok(Some((raw, data)));
+        }
+    }
+}
+
+impl<R: Read + Send + 'static> RawBlockReader<R> {
+    /// [`Self::new`] with a reading thread and `threads` inflate threads (one or none: the same
+    /// as `new`). The blocks and the first error are those of the single-threaded reader.
+    pub fn with_threads(inner: R, address: u64, threads: usize) -> Self {
+        let threads = threads.min(MAX_THREADS as usize);
+        if threads < 2 {
+            return Self::new(inner, address);
+        }
+        let (jtx, jrx) = mpsc::sync_channel::<RawJob>(threads * 4);
+        let jrx = Arc::new(Mutex::new(jrx));
+        let (dtx, drx) = mpsc::sync_channel::<RawDone>(threads * 4);
+        let mut started = 0;
+        for i in 0..threads {
+            let jrx = Arc::clone(&jrx);
+            let dtx = dtx.clone();
+            let spawned = thread::Builder::new()
+                .name(format!("bgzf-rawinflate-{i}"))
+                .spawn(move || {
+                    let mut decomp = Decompressor::new();
+                    loop {
+                        let job = match jrx.lock() {
+                            Ok(g) => g.recv(),
+                            Err(_) => return,
+                        };
+                        let Ok(job) = job else { return };
+                        let item = match job.end {
+                            Some(end) => end,
+                            None => {
+                                let mut data = vec![0u8; MAX_BLOCK_SIZE];
+                                let r =
+                                    inflate_block(&mut decomp, &job.raw, &mut data, job.address);
+                                match r {
+                                    Ok(0) => RawItem::Empty,
+                                    Ok(len) => {
+                                        data.truncate(len);
+                                        RawItem::Block(job.raw, data)
+                                    }
+                                    Err(e) => RawItem::Err(e),
+                                }
+                            }
+                        };
+                        if dtx.send(RawDone { seq: job.seq, item }).is_err() {
+                            return;
+                        }
+                    }
+                });
+            if spawned.is_ok() {
+                started += 1;
+            }
+        }
+        drop(dtx);
+        // The stream goes through a slot so it can be taken back if the reader cannot start.
+        let slot = Arc::new(Mutex::new(Some(inner)));
+        let thread_slot = Arc::clone(&slot);
+        let reader = if started > 0 {
+            thread::Builder::new()
+                .name("bgzf-rawread".into())
+                .spawn(move || {
+                    let inner = thread_slot
+                        .lock()
+                        .ok()
+                        .and_then(|mut s| s.take())
+                        .expect("stream handed to the reading thread");
+                    raw_read_loop(inner, address, &jtx);
+                })
+                .ok()
+        } else {
+            None
+        };
+        if reader.is_none() {
+            // `jtx` went with the closure, so any workers stop; read on this thread.
+            let inner = slot
+                .lock()
+                .ok()
+                .and_then(|mut s| s.take())
+                .expect("stream not taken by a thread that never started");
+            return Self::new(inner, address);
+        }
+        Self {
+            mode: RawMode::Par {
+                results: drx,
+                held: BTreeMap::new(),
+                next: 0,
+            },
+            done: false,
+        }
+    }
+}
+
+/// The reading thread of [`RawBlockReader::with_threads`]: raw blocks, then how the stream ended,
+/// in order to the inflate threads. Stops when they are gone.
+fn raw_read_loop<R: Read>(mut inner: R, mut address: u64, jobs: &mpsc::SyncSender<RawJob>) {
+    let mut seq = 0u64;
+    loop {
+        let mut raw = vec![0u8; MAX_BLOCK_SIZE];
+        let (end, n) = match read_raw_block(&mut inner, address, &mut raw) {
+            Ok(0) => (Some(RawItem::Eof), 0),
+            Ok(n) => (None, n),
+            Err(e) => (Some(RawItem::Err(e)), 0),
+        };
+        raw.truncate(n);
+        let last = end.is_some();
+        let job = RawJob {
+            seq,
+            address,
+            raw,
+            end,
+        };
+        if jobs.send(job).is_err() || last {
+            return;
+        }
+        seq += 1;
+        address += n as u64;
     }
 }
 

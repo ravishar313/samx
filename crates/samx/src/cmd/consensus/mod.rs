@@ -781,17 +781,43 @@ fn rbyte(rc: &RefCache, i: i64) -> u8 {
         .unwrap_or(0)
 }
 
-/// `fprintf("%.*s\n", n, s)`: stops at a NUL.
-fn put_line(out: &mut Vec<u8>, s: &[u8]) {
+/// Output is written out once it holds this many bytes.
+const OUT_CHUNK: usize = 1 << 16;
+
+/// `fprintf("%.*s\n", n, s)`: stops at a NUL. `out` goes through `flush` whenever it holds
+/// [`OUT_CHUNK`] bytes (a line can be a whole chromosome); `false` if `flush` failed.
+fn put_line(out: &mut Vec<u8>, flush: &mut dyn FnMut(&mut Vec<u8>) -> bool, s: &[u8]) -> bool {
     let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
-    out.extend_from_slice(&s[..end]);
+    for piece in s[..end].chunks(OUT_CHUNK) {
+        out.extend_from_slice(piece);
+        if out.len() >= OUT_CHUNK && !flush(out) {
+            return false;
+        }
+    }
     out.push(b'\n');
+    out.len() < OUT_CHUNK || flush(out)
 }
 
-/// `dump_fastq`
-fn dump_fastq(o: &Opts, out: &mut Vec<u8>, name: &[u8], seq: &[u8], seq_l: usize, qual: &[u8]) {
+/// A finished reference's consensus, queued by a [`Ctx`] to be formatted as it is written.
+struct Dump {
+    name: Vec<u8>,
+    seq: Vec<u8>,
+    qual: Vec<u8>,
+}
+
+/// `dump_fastq`: `out` goes through `flush` whenever it holds [`OUT_CHUNK`] bytes, so the
+/// formatted sequence never exists whole next to `seq` and `qual`. `false` if `flush` failed.
+fn dump_fastq(
+    o: &Opts,
+    out: &mut Vec<u8>,
+    flush: &mut dyn FnMut(&mut Vec<u8>) -> bool,
+    name: &[u8],
+    seq: &[u8],
+    seq_l: usize,
+    qual: &[u8],
+) -> bool {
     if seq_l == 0 {
-        return;
+        return true;
     }
     out.push(if o.fmt == Fmt::Fastq { b'@' } else { b'>' });
     out.extend_from_slice(name);
@@ -800,7 +826,13 @@ fn dump_fastq(o: &Opts, out: &mut Vec<u8>, name: &[u8], seq: &[u8], seq_l: usize
     let mut i = 0usize;
     while i < seq_l {
         let n = ll.min(seq_l - i);
-        put_line(out, seq.get(i..(i + n).min(seq.len())).unwrap_or(&[]));
+        if !put_line(
+            out,
+            flush,
+            seq.get(i..(i + n).min(seq.len())).unwrap_or(&[]),
+        ) {
+            return false;
+        }
         i = i.saturating_add(ll);
     }
     if o.fmt == Fmt::Fastq {
@@ -808,10 +840,24 @@ fn dump_fastq(o: &Opts, out: &mut Vec<u8>, name: &[u8], seq: &[u8], seq_l: usize
         let mut i = 0usize;
         while i < seq_l {
             let n = ll.min(seq_l - i);
-            put_line(out, qual.get(i..(i + n).min(qual.len())).unwrap_or(&[]));
+            if !put_line(
+                out,
+                flush,
+                qual.get(i..(i + n).min(qual.len())).unwrap_or(&[]),
+            ) {
+                return false;
+            }
             i = i.saturating_add(ll);
         }
     }
+    true
+}
+
+/// Write `buf` to `out` and empty it; `false` if the write failed.
+fn flush_to(out: &mut dyn Write, buf: &mut Vec<u8>) -> bool {
+    let ok = out.write_all(buf).is_ok();
+    buf.clear();
+    ok
 }
 
 /// `kputw` of an `int`
@@ -832,6 +878,8 @@ struct Ctx<'a> {
     discard_ks: bool,
     /// What samtools `fprintf`s straight to the output.
     direct: Vec<u8>,
+    /// Finished references not yet formatted into `direct` (see [`Ctx::flush_dumps`]).
+    dumps: Vec<Dump>,
     ks_pileup: Vec<u8>,
     seq: Vec<u8>,
     qual: Vec<u8>,
@@ -855,6 +903,7 @@ impl<'a> Ctx<'a> {
             threaded: o.nthreads != 0,
             discard_ks: false,
             direct: Vec::new(),
+            dumps: Vec::new(),
             ks_pileup: Vec::new(),
             seq: Vec::new(),
             qual: Vec::new(),
@@ -871,6 +920,37 @@ impl<'a> Ctx<'a> {
 
     fn update_ref(&mut self, tid: i32) -> i64 {
         update_ref(self.o, self.h, self.rc, &mut self.cref, tid)
+    }
+
+    /// `dump_fastq` of a finished reference, formatted when it is written (see
+    /// [`Ctx::flush_dumps`]). `seq` and `qual` are left empty.
+    fn queue_dump(&mut self, name: Vec<u8>) {
+        if self.seq.is_empty() {
+            return;
+        }
+        self.dumps.push(Dump {
+            name,
+            seq: std::mem::take(&mut self.seq),
+            qual: std::mem::take(&mut self.qual),
+        });
+    }
+
+    /// Format the queued references into `direct`, writing it out to `w` as it fills (what is
+    /// left stays in `direct`). `false` if a write failed.
+    fn flush_dumps(&mut self, w: &mut dyn Write) -> bool {
+        let mut ok = true;
+        for d in std::mem::take(&mut self.dumps) {
+            ok &= dump_fastq(
+                self.o,
+                &mut self.direct,
+                &mut |b: &mut Vec<u8>| flush_to(&mut *w, b),
+                &d.name,
+                &d.seq,
+                d.seq.len(),
+                &d.qual,
+            );
+        }
+        ok
     }
 
     /// `empty_pileup2`
@@ -1018,13 +1098,7 @@ impl<'a> Ctx<'a> {
                     }
                 }
                 let name = name_or_null(tid2name(self.h, self.last_tid)).to_vec();
-                let (seq, qual) = (
-                    std::mem::take(&mut self.seq),
-                    std::mem::take(&mut self.qual),
-                );
-                dump_fastq(o, &mut self.direct, &name, &seq, seq.len(), &qual);
-                self.seq = seq;
-                self.qual = qual;
+                self.queue_dump(name);
             }
             if self.update_ref(tid) < 0 {
                 return -1;
@@ -1309,11 +1383,14 @@ struct Job<'c, 'a> {
 impl Job<'_, '_> {
     /// Write the output out once it has grown.
     fn flush_sink(&mut self) {
-        if let Some(s) = self.sink.as_mut()
-            && self.c.direct.len() >= 1 << 16
-        {
-            self.werr |= s.write_all(&self.c.direct).is_err();
-            self.c.direct.clear();
+        if let Some(s) = self.sink.as_mut() {
+            if !self.c.dumps.is_empty() {
+                self.werr |= !self.c.flush_dumps(&mut **s);
+            }
+            if self.c.direct.len() >= 1 << 16 {
+                self.werr |= s.write_all(&self.c.direct).is_err();
+                self.c.direct.clear();
+            }
         }
     }
 
@@ -1739,6 +1816,7 @@ fn serial_loop(
             } else if let Err(e) = fasta_tail(&mut c, nt) {
                 break Err(e);
             }
+            werr |= !c.flush_dumps(&mut *out);
             if c.direct.len() >= 1 << 16 {
                 werr |= out.write_all(&c.direct).is_err();
                 c.direct.clear();
@@ -1749,6 +1827,7 @@ fn serial_loop(
             _ => break Ok(()),
         }
     };
+    werr |= !c.flush_dumps(&mut *out);
     werr |= out.write_all(&c.direct).is_err();
     c.direct.clear();
     if werr {
@@ -1796,10 +1875,7 @@ fn fasta_tail(c: &mut Ctx, nt: i32) -> std::result::Result<(), Fail> {
                 }
                 _ => trunc1023(rname.to_vec()),
             };
-            let (seq, qual) = (std::mem::take(&mut c.seq), std::mem::take(&mut c.qual));
-            dump_fastq(o, &mut c.direct, &name, &seq, seq.len(), &qual);
-            c.seq = seq;
-            c.qual = qual;
+            c.queue_dump(name);
         }
         if c.iter.is_none() && o.all_bases > 1 {
             c.last_tid += 1;
@@ -2231,7 +2307,19 @@ fn parallel(
                         let (mut us, mut ue) = (-1i64, 0i64);
                         append_cons(o, h, &mut rc0, &res, &mut seq, &mut qual, &mut us, &mut ue);
                         let name = name_or_null(tid2name(h, *chr)).to_vec();
-                        dump_fastq(o, &mut buf, &name, &seq, rlen.max(0) as usize, &qual);
+                        if !dump_fastq(
+                            o,
+                            &mut buf,
+                            &mut |b: &mut Vec<u8>| flush_to(&mut *out, b),
+                            &name,
+                            &seq,
+                            rlen.max(0) as usize,
+                            &qual,
+                        ) {
+                            werr = true;
+                            buf.clear();
+                            break 'units;
+                        }
                     }
                 }
                 Unit::Blocks { name, jobs: js } => {
@@ -2260,8 +2348,20 @@ fn parallel(
                             buf.clear();
                         }
                     }
-                    if o.fmt != Fmt::Pileup {
-                        dump_fastq(o, &mut buf, name, &seq, ue.max(0) as usize, &qual);
+                    if o.fmt != Fmt::Pileup
+                        && !dump_fastq(
+                            o,
+                            &mut buf,
+                            &mut |b: &mut Vec<u8>| flush_to(&mut *out, b),
+                            name,
+                            &seq,
+                            ue.max(0) as usize,
+                            &qual,
+                        )
+                    {
+                        werr = true;
+                        buf.clear();
+                        break 'units;
                     }
                 }
             }

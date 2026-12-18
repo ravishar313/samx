@@ -21,7 +21,7 @@ use super::ksort::{hash_x31_wang, introsort};
 use super::out::Out;
 
 /// Bucket bytes kept in memory before spilling to the temporary files.
-pub const MEM_BUDGET: usize = 64 << 20;
+pub const MEM_BUDGET: usize = 16 << 20;
 
 /// Bytes in front of each record in a bucket: its length and its name hash.
 const FRAME: usize = 8;
@@ -127,7 +127,9 @@ fn spill_one(b: &mut Bucket, header: &Header) -> Result<(), String> {
         w.write_record(header, rec)
             .map_err(|e| write_fail(&b.name, &e))?;
     }
-    b.mem.clear();
+    // Give the memory back: a bucket's buffer would otherwise keep its largest size for the
+    // rest of the run, in every one of the buckets.
+    b.mem = Vec::new();
     Ok(())
 }
 

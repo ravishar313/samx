@@ -725,30 +725,41 @@ impl IndexedReader {
     }
 
     /// Visit records overlapping `region` (one region, like `sam_itr_querys`), in file order.
+    #[inline]
     pub fn query<F>(&mut self, header: &Header, region: &Region, mut f: F) -> io::Result<()>
     where
         F: FnMut(&RecordBuf) -> io::Result<bool>,
     {
+        self.query_dyn(header, region, &mut f)
+    }
+
+    fn query_dyn(
+        &mut self,
+        header: &Header,
+        region: &Region,
+        f: &mut dyn FnMut(&RecordBuf) -> io::Result<bool>,
+    ) -> io::Result<()> {
         let filter = self.filter.clone();
         let mut g = |r: &RecordBuf| match &filter {
             Some(flt) if !flt.keep_buf(r)? => Ok(true),
             _ => f(r),
         };
         match region {
-            Region::All => self.scan(header, g),
+            Region::All => self.scan(header, &mut g),
             Region::Unmapped => self.unmapped(header, &mut g).map(|_| ()),
             Region::Ref { .. } => {
                 let Some(span) = Self::span(header, region) else {
                     return Ok(());
                 };
                 // The query evaluates the filter itself.
-                self.spans(header, &[span], &mut f).map(|_| ())
+                self.spans(header, &[span], f).map(|_| ())
             }
         }
     }
 
     /// `-M` semantics (`sam_itr_regarray`): regions merged, each record visited once, in file
     /// order; `*` adds the unplaced unmapped records at the end; `.` means everything.
+    #[inline]
     pub fn query_multi<F>(
         &mut self,
         header: &Header,
@@ -758,8 +769,17 @@ impl IndexedReader {
     where
         F: FnMut(&RecordBuf) -> io::Result<bool>,
     {
+        self.query_multi_dyn(header, regions, &mut f)
+    }
+
+    fn query_multi_dyn(
+        &mut self,
+        header: &Header,
+        regions: &[Region],
+        f: &mut dyn FnMut(&RecordBuf) -> io::Result<bool>,
+    ) -> io::Result<()> {
         if regions.contains(&Region::All) {
-            return self.query(header, &Region::All, f);
+            return self.query_dyn(header, &Region::All, f);
         }
         let filter = self.filter.clone();
         let mut spans: Vec<Span> = regions
@@ -775,7 +795,7 @@ impl IndexedReader {
             }
         }
         // The query evaluates the filter itself.
-        if !self.spans(header, &merged, &mut f)? {
+        if !self.spans(header, &merged, f)? {
             return Ok(());
         }
         if regions.contains(&Region::Unmapped) {
@@ -790,10 +810,20 @@ impl IndexedReader {
 
     /// [`Self::query`] for BAM input with raw records (see [`crate::raw`]); `Ok(false)` when the
     /// input is not BAM (use [`Self::query`] then).
+    #[inline]
     pub fn query_raw<F>(&mut self, header: &Header, region: &Region, mut f: F) -> io::Result<bool>
     where
         F: FnMut(&[u8]) -> io::Result<bool>,
     {
+        self.query_raw_dyn(header, region, &mut f)
+    }
+
+    fn query_raw_dyn(
+        &mut self,
+        header: &Header,
+        region: &Region,
+        f: &mut dyn FnMut(&[u8]) -> io::Result<bool>,
+    ) -> io::Result<bool> {
         if !self.is_raw() {
             return Ok(false);
         }
@@ -808,7 +838,7 @@ impl IndexedReader {
             Region::Ref { .. } => {
                 if let Some(span) = Self::span(header, region) {
                     // The query evaluates the filter itself.
-                    self.spans_raw(header, &[span], &mut f)?;
+                    self.spans_raw(header, &[span], f)?;
                 }
             }
         }
@@ -816,6 +846,7 @@ impl IndexedReader {
     }
 
     /// [`Self::query_multi`] for BAM input with raw records; `Ok(false)` when not BAM.
+    #[inline]
     pub fn query_multi_raw<F>(
         &mut self,
         header: &Header,
@@ -825,11 +856,20 @@ impl IndexedReader {
     where
         F: FnMut(&[u8]) -> io::Result<bool>,
     {
+        self.query_multi_raw_dyn(header, regions, &mut f)
+    }
+
+    fn query_multi_raw_dyn(
+        &mut self,
+        header: &Header,
+        regions: &[Region],
+        f: &mut dyn FnMut(&[u8]) -> io::Result<bool>,
+    ) -> io::Result<bool> {
         if !self.is_raw() {
             return Ok(false);
         }
         if regions.contains(&Region::All) {
-            return self.query_raw(header, &Region::All, f);
+            return self.query_raw_dyn(header, &Region::All, f);
         }
         let filter = self.filter.clone();
         let merged = merge_spans(
@@ -839,7 +879,7 @@ impl IndexedReader {
                 .collect(),
         );
         // The query evaluates the filter itself.
-        if self.spans_raw(header, &merged, &mut f)? && regions.contains(&Region::Unmapped) {
+        if self.spans_raw(header, &merged, f)? && regions.contains(&Region::Unmapped) {
             let mut g = |r: &[u8]| match &filter {
                 Some(flt) if !flt.keep_raw(r)? => Ok(true),
                 _ => f(r),
@@ -883,10 +923,12 @@ impl IndexedReader {
 
     /// Raw version of [`Self::spans`]: on BAM, htslib's chunk walk ([`walk_chunks`]) over raw
     /// records; on CRAM, [`cram_spans_raw`].
-    fn spans_raw<F>(&mut self, header: &Header, spans: &[Span], f: &mut F) -> io::Result<bool>
-    where
-        F: FnMut(&[u8]) -> io::Result<bool>,
-    {
+    fn spans_raw(
+        &mut self,
+        header: &Header,
+        spans: &[Span],
+        f: &mut dyn FnMut(&[u8]) -> io::Result<bool>,
+    ) -> io::Result<bool> {
         let filter = self.filter.clone();
         if let Kind::Cram {
             reader,
@@ -933,14 +975,15 @@ impl IndexedReader {
     }
 
     /// Every record from the start of the file, raw.
-    fn scan_raw<F>(&mut self, header: &Header, f: &mut F) -> io::Result<bool>
-    where
-        F: FnMut(&[u8]) -> io::Result<bool>,
-    {
+    fn scan_raw(
+        &mut self,
+        header: &Header,
+        f: &mut dyn FnMut(&[u8]) -> io::Result<bool>,
+    ) -> io::Result<bool> {
         let n_targets = header.parsed().reference_sequences().len() as i32;
         let mut reader = AlignmentReader::open(&self.path, &self.opts)?;
         reader.read_header()?;
-        if let Some(done) = reader.for_each_raw_cram(header.parsed(), |r| f(r))? {
+        if let Some(done) = reader.for_each_raw_cram_dyn(header.parsed(), f)? {
             return Ok(done);
         }
         let stream = reader
@@ -956,10 +999,11 @@ impl IndexedReader {
     }
 
     /// Unplaced unmapped records (`*`), raw.
-    fn unmapped_raw<F>(&mut self, header: &Header, f: &mut F) -> io::Result<bool>
-    where
-        F: FnMut(&[u8]) -> io::Result<bool>,
-    {
+    fn unmapped_raw(
+        &mut self,
+        header: &Header,
+        f: &mut dyn FnMut(&[u8]) -> io::Result<bool>,
+    ) -> io::Result<bool> {
         if !self.is_bam() {
             // CRAM: no index entry for the unplaced records; scan (as `unmapped` does).
             return self.scan_raw(header, &mut |r: &[u8]| {
@@ -987,10 +1031,12 @@ impl IndexedReader {
 
     /// Records overlapping any of `spans` (sorted, merged), each once, in file order.
     /// Returns false if `f` asked to stop.
-    fn spans<F>(&mut self, header: &Header, spans: &[Span], f: &mut F) -> io::Result<bool>
-    where
-        F: FnMut(&RecordBuf) -> io::Result<bool>,
-    {
+    fn spans(
+        &mut self,
+        header: &Header,
+        spans: &[Span],
+        f: &mut dyn FnMut(&RecordBuf) -> io::Result<bool>,
+    ) -> io::Result<bool> {
         let overlaps = |rec: &RecordBuf, tid: usize, beg: u64, end: u64| -> bool {
             rec.reference_sequence_id() == Some(tid)
                 && pos0(rec).is_some_and(|p| p < end && endpos(rec, p) > beg)
@@ -1123,19 +1169,21 @@ impl IndexedReader {
 
     /// Unplaced unmapped records (`*`), from the last mapped record's block to EOF.
     /// Every record from the start of the file (no index).
-    fn scan<F>(&self, header: &Header, f: F) -> io::Result<()>
-    where
-        F: FnMut(&RecordBuf) -> io::Result<bool>,
-    {
+    fn scan(
+        &self,
+        header: &Header,
+        f: &mut dyn FnMut(&RecordBuf) -> io::Result<bool>,
+    ) -> io::Result<()> {
         let mut reader = AlignmentReader::open(&self.path, &self.opts)?;
         reader.read_header()?;
-        reader.for_each_record(header.parsed(), f)
+        reader.for_each_record_dyn(header.parsed(), f)
     }
 
-    fn unmapped<F>(&mut self, header: &Header, f: &mut F) -> io::Result<bool>
-    where
-        F: FnMut(&RecordBuf) -> io::Result<bool>,
-    {
+    fn unmapped(
+        &mut self,
+        header: &Header,
+        f: &mut dyn FnMut(&RecordBuf) -> io::Result<bool>,
+    ) -> io::Result<bool> {
         match &mut self.kind {
             Kind::Bam { reader, index } => {
                 let mut record = RecordBuf::default();
@@ -1149,7 +1197,7 @@ impl IndexedReader {
                     Ok(true)
                 } else {
                     let mut stop = false;
-                    self.scan(header, |r| {
+                    self.scan(header, &mut |r| {
                         if r.reference_sequence_id().is_none() && !f(r)? {
                             stop = true;
                             return Ok(false);
@@ -1161,7 +1209,7 @@ impl IndexedReader {
             }
             Kind::Cram { .. } => {
                 let mut stop = false;
-                self.scan(header, |r| {
+                self.scan(header, &mut |r| {
                     if r.reference_sequence_id().is_none() && !f(r)? {
                         stop = true;
                         return Ok(false);
@@ -1348,7 +1396,7 @@ fn walk_chunks<S: ChunkSrc>(
 /// Raw version of the CRAM branch of [`IndexedReader::spans`]: per reference, one query over
 /// [min beg, max end), filtered to the spans with the same overlap test.
 #[allow(clippy::too_many_arguments)]
-fn cram_spans_raw<F>(
+fn cram_spans_raw(
     reader: &mut cram::io::Reader<File>,
     index: &cram::crai::Index,
     prefix: &[u8],
@@ -1357,11 +1405,8 @@ fn cram_spans_raw<F>(
     header: &Header,
     spans: &[Span],
     filter: Option<&crate::filter::RecordFilter>,
-    f: &mut F,
-) -> io::Result<bool>
-where
-    F: FnMut(&[u8]) -> io::Result<bool>,
-{
+    f: &mut dyn FnMut(&[u8]) -> io::Result<bool>,
+) -> io::Result<bool> {
     let parsed = header.parsed();
     let mut conv = crate::raw::cram::CramRaw::new(parsed, minimal, prefix);
     if !md_nm {
@@ -1428,7 +1473,7 @@ struct CramGroup {
 /// [`cram_spans_raw`] with the containers decoded on `threads` worker threads: the same
 /// containers in the same order, the same record filters, the same errors at the same point.
 #[allow(clippy::too_many_arguments)]
-fn cram_spans_raw_threaded<F>(
+fn cram_spans_raw_threaded(
     reader: &mut cram::io::Reader<File>,
     index: &cram::crai::Index,
     prefix: &[u8],
@@ -1438,11 +1483,8 @@ fn cram_spans_raw_threaded<F>(
     header: &Header,
     spans: &[Span],
     filter: Option<&crate::filter::RecordFilter>,
-    f: &mut F,
-) -> io::Result<bool>
-where
-    F: FnMut(&[u8]) -> io::Result<bool>,
-{
+    f: &mut dyn FnMut(&[u8]) -> io::Result<bool>,
+) -> io::Result<bool> {
     let parsed = header.parsed();
     let decode_repo = reader.reference_sequence_repository().clone();
     let t = crate::raw::cram::Threads {
@@ -1458,7 +1500,7 @@ where
     let mut group: Option<CramGroup> = None;
     let mut next_span = 0;
     let mut k = 0;
-    let next = |c: &mut cram::io::reader::Container| -> io::Result<Option<CramGroup>> {
+    let mut next = |c: &mut cram::io::reader::Container| -> io::Result<Option<CramGroup>> {
         loop {
             let g = match group {
                 Some(g) => g,
@@ -1520,7 +1562,7 @@ where
     };
     let Some(flt) = filter else {
         let post = |g: &CramGroup, rec: &[u8]| hit(&spans[g.lo..g.hi], rec);
-        return crate::raw::cram::for_each_threaded_with(&t, next, &pre, &post, f);
+        return crate::raw::cram::for_each_threaded_with_dyn(&t, &mut next, &pre, &post, f);
     };
     // The decoder's range is the group's: the filter sees every record in it (in order, on
     // this thread), then the span test.
@@ -1531,7 +1573,7 @@ where
         }
         f(rec)
     };
-    crate::raw::cram::for_each_threaded_with(&t, next, &pre, &post, &mut g)
+    crate::raw::cram::for_each_threaded_with_dyn(&t, &mut next, &pre, &post, &mut g)
 }
 
 /// Whether `[beg0, end0)` on `tid` overlaps one of `spans`, which [`merge_spans`] left sorted

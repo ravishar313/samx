@@ -42,6 +42,9 @@ pub struct Global {
     /// `-@` was given; without it samx picks [`samx_core::threads::default_extra`].
     pub threads_given: bool,
     pub write_index: bool,
+    /// `--output-fmt-option reuse-blocks=1` (samx only, off by default): copy BGZF blocks whose
+    /// records are all kept straight to the output on BAM to BAM conversion.
+    pub reuse_blocks: bool,
 }
 
 impl Global {
@@ -347,6 +350,30 @@ fn add_fmt_option(opts: &mut Vec<(String, String)>, arg: &str) -> bool {
     super::super::htsopts::add_fmt_option(opts, arg)
 }
 
+/// `--output-fmt-option` / `-O fmt,opt` item: samx's own `reuse-blocks` (also `reuse_blocks`),
+/// else htslib's `hts_opt_add` validation. `reuse-blocks` is not an htslib option, so it is
+/// never kept in `out_opts`.
+fn add_out_fmt_option(g: &mut Global, arg: &str) -> bool {
+    let (name, val) = match arg.split_once('=') {
+        Some((n, v)) => (n, Some(v)),
+        None => (arg, None),
+    };
+    let lname = name.to_ascii_lowercase().replace('-', "_");
+    let cased = name == name.to_ascii_lowercase() || name == name.to_ascii_uppercase();
+    if lname != "reuse_blocks" || !cased {
+        return add_fmt_option(&mut g.out_opts, arg);
+    }
+    match val {
+        None | Some("1") => g.reuse_blocks = true,
+        Some("0") => g.reuse_blocks = false,
+        Some(_) => {
+            eprintln!("[E::hts_opt_add] Invalid value for option '{name}'");
+            return false;
+        }
+    }
+    true
+}
+
 /// htslib `hts_parse_format`: `fmt[,opt[=val]]...`.
 fn parse_out_format(g: &mut Global, s: &str) -> bool {
     let (kw, rest) = match s.find(',') {
@@ -366,7 +393,7 @@ fn parse_out_format(g: &mut Global, s: &str) -> bool {
     };
     g.out_format = Some(fmt);
     for part in rest.split(',').filter(|p| !p.is_empty()) {
-        if !add_fmt_option(&mut g.out_opts, part) {
+        if !add_out_fmt_option(g, part) {
             return false;
         }
     }
@@ -656,7 +683,7 @@ pub fn parse(args: &[String]) -> Result<Settings, Exit> {
                 global_post(&mut s.ga);
             }
             code::OUTPUT_FMT_OPTION => {
-                if !add_fmt_option(&mut s.ga.out_opts, optarg) {
+                if !add_out_fmt_option(&mut s.ga, optarg) {
                     return Err(usage_error());
                 }
                 global_post(&mut s.ga);

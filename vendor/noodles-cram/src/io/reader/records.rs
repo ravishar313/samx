@@ -85,6 +85,7 @@ where
 /// samx patch: pass each record of `container` to `f` as decoded, without converting it to a
 /// `RecordBuf` (minimal decoding if the reader is set to it). `f` returns `Ok(false)` to stop;
 /// the result is then `Ok(false)`.
+#[inline]
 pub(crate) fn visit_container<R, F>(
     reader: &Reader<R>,
     header: &sam::Header,
@@ -94,7 +95,7 @@ pub(crate) fn visit_container<R, F>(
 where
     F: FnMut(&crate::Record<'_>) -> io::Result<bool>,
 {
-    visit_container_with(
+    visit_container_with_dyn(
         header,
         container,
         &reader.reference_sequence_repository,
@@ -106,6 +107,7 @@ where
 /// samx patch: [`visit_container`] without a reader (the reference repository and minimal
 /// decoding given), so containers read by [`Reader::read_container`] can be decoded on other
 /// threads.
+#[inline]
 pub fn visit_container_with<F>(
     header: &sam::Header,
     container: &Container,
@@ -116,6 +118,16 @@ pub fn visit_container_with<F>(
 where
     F: FnMut(&crate::Record<'_>) -> io::Result<bool>,
 {
+    visit_container_with_dyn(header, container, reference_sequence_repository, minimal, f)
+}
+
+fn visit_container_with_dyn(
+    header: &sam::Header,
+    container: &Container,
+    reference_sequence_repository: &fasta::Repository,
+    minimal: bool,
+    mut f: &mut dyn FnMut(&crate::Record<'_>) -> io::Result<bool>,
+) -> io::Result<bool> {
     if minimal {
         return super::minimal::for_each_record(header, container, f);
     }
@@ -135,7 +147,7 @@ where
             &external_data_srcs,
         )?;
 
-        if !records.for_each_consume(f)? {
+        if !records.for_each_consume(&mut f)? {
             return Ok(false);
         }
     }
@@ -146,6 +158,7 @@ where
 /// samx patch: [`visit_container_with`] (full decoding) with the tag values left unread where
 /// that is safe (`skip::tags`): records come
 /// without their stored tags (the read group from the RG series is still set).
+#[inline]
 pub fn visit_container_without_tags<F>(
     header: &sam::Header,
     container: &Container,
@@ -155,6 +168,15 @@ pub fn visit_container_without_tags<F>(
 where
     F: FnMut(&crate::Record<'_>) -> io::Result<bool>,
 {
+    visit_container_without_tags_dyn(header, container, reference_sequence_repository, f)
+}
+
+fn visit_container_without_tags_dyn(
+    header: &sam::Header,
+    container: &Container,
+    reference_sequence_repository: &fasta::Repository,
+    mut f: &mut dyn FnMut(&crate::Record<'_>) -> io::Result<bool>,
+) -> io::Result<bool> {
     let compression_header = container.compression_header()?;
     let (skip, blocks) = super::container::slice::reader::skip::tags(&compression_header);
 
@@ -170,7 +192,7 @@ where
             skip,
         )?;
 
-        if !records.for_each_consume(f)? {
+        if !records.for_each_consume(&mut f)? {
             return Ok(false);
         }
     }
