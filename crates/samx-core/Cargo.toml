@@ -10,6 +10,10 @@ keywords.workspace = true
 categories.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["remote"]
+remote = ["dep:ureq", "dep:rustls"]
+
 [dependencies]
 memchr = "2.8"
 noodles = { workspace = true }
@@ -20,3 +24,6 @@ regex = { version = "1.13.2", default-features = false, features = ["std", "perf
 # BGZF/CRAM CRC-32 (see crc32 in src/index/deflate.rs).
 crc32fast = "1.5"
 # CRAM writing: slice and @SQ M5 checksums (the version noodles-cram already uses).
+# Remote HTTP/HTTPS I/O (synchronous, no async runtime, `ring` TLS so musl and MSVC need no cmake/nasm).
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }

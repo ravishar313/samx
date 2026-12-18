@@ -3,7 +3,7 @@
 //! construction while reading, `.gzi`-driven random access (`bgzf_useek`), and a block writer
 //! that records the `.gzi` of what it writes.
 
-use std::fs::File;
+use crate::io::ByteStream;
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 
 use flate2::{Crc, Decompress, FlushDecompress, Status};
@@ -111,7 +111,7 @@ fn read_full(r: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
 
 /// A readable FASTA/FASTQ file, plain or BGZF.
 pub struct ByteReader {
-    file: BufReader<File>,
+    file: BufReader<ByteStream>,
     kind: FileKind,
     /// Current decompressed (or plain chunk) data.
     buf: Vec<u8>,
@@ -133,8 +133,9 @@ pub struct ByteReader {
 
 impl ByteReader {
     pub fn open(path: impl AsRef<std::path::Path>) -> io::Result<Self> {
-        let mut f = crate::io::open_file(path)?;
-        if f.metadata()?.is_dir() {
+        let s = path.as_ref().to_string_lossy();
+        let mut f = crate::io::open_stream(&s)?;
+        if f.is_dir()? {
             return Err(io::Error::other("Is a directory"));
         }
         let mut magic = [0u8; HEADER_LEN];
