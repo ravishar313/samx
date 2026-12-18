@@ -185,7 +185,9 @@ def _check_inline_index(bin_: Path, out_dir: Path, idx_name: str, expected: byte
             # Unthreaded SAM.gz --write-index omits end-of-block offset amending (matching htslib).
             if target.name.endswith(".sam.gz") and re_dec is not None and act_dec is not None:
                 ends = _bgzf_block_ends(target.read_bytes())
-                if _normalize_idx_voffs(act_dec, ek == "csi", ends) == _normalize_idx_voffs(re_dec, ek == "csi", ends):
+                norm_act = _normalize_idx_voffs(act_dec, ek == "csi", ends)
+                norm_re = _normalize_idx_voffs(re_dec, ek == "csi", ends)
+                if norm_act is not None and norm_act == norm_re:
                     return True
     return False
 
