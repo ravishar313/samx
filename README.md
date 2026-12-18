@@ -4,7 +4,7 @@
 
 All 40 `samtools` subcommands and flags work the same way: swap `samtools` for `samx` (or symlink/rename `samx` as `samtools` / `samtools.exe`) and existing bioinformatics scripts, pipelines, and downstream tools keep working with identical outputs — faster by default and without shared-library headaches.
 
-`v0.1.0` — compatible with `samtools 1.25` · MIT / Apache-2.0.
+`v0.2.0` — compatible with `samtools 1.25` · MIT / Apache-2.0.
 
 ---
 
@@ -13,13 +13,13 @@ All 40 `samtools` subcommands and flags work the same way: swap `samtools` for `
 `samtools` is foundational to modern genomics, but its 17-year-old C + POSIX codebase creates everyday friction:
 
 1. **Faster out of the box — without changing outputs.**
-   `samtools` runs single-threaded unless you remember `-@ N` on every command. `samx` automatically uses `min(4, cores)` threads when `-@` is omitted while keeping text and BGZF outputs **byte-for-byte identical** to single-threaded `samtools`. Even at the exact same thread count, `samx` matches or beats `samtools 1.25` on **all 305 benchmarks** (median `0.78×` wall time, worst `0.994×`).
+   `samtools` runs single-threaded unless you remember `-@ N` on every command. `samx` automatically uses `min(4, cores)` threads when `-@` is omitted while keeping text and decompressed BGZF outputs **byte-for-byte identical** to single-threaded `samtools` (and raw compressed BGZF identical on large BAMs at levels 0, 1, and 6). Even at the exact same thread count, `samx 0.1.0` matched or beat `samtools 1.25` on **all 305 benchmarks** (median `0.78×` wall time, worst `0.994×`).
 2. **First-class native Windows, macOS, and static Linux HPC binaries.**
-   `samtools`, `htslib`, and most of Bioconda do not build natively for Windows, forcing Windows users into WSL, Cygwin, or Docker. `samx` ships a single self-contained native `samx.exe` (zero DLLs), native Apple Silicon & Intel macOS builds, and an **11 MB static Linux `musl` binary** (`ldd`: statically linked) that runs on any HPC cluster node regardless of glibc or `libhts` versions.
+   `samtools`, `htslib`, and most of Bioconda do not build natively for Windows, forcing Windows users into WSL, Cygwin, or Docker. `samx` ships a single self-contained native `samx.exe` (zero DLLs, `6.6 MiB`), native Apple Silicon (`5.5 MiB`) & Intel macOS builds, and a **7.4 MiB static Linux `musl` binary** (`ldd`: statically linked) that runs on any HPC cluster node regardless of glibc or `libhts` versions.
 3. **True drop-in `samtools 1.25` compatibility.**
    `samx` implements all **40/40 subcommands** and **907/907 in-scope flags**, passes **8,768/8,768** automated parity cases against `samtools 1.25` on Linux and Windows 11 (8,767 on macOS), and supports `argv[0]` dispatch so `ln -s samx samtools` (or renaming `samx.exe` → `samtools.exe`) plugs straight into Snakemake, Nextflow / `nf-core`, and MultiQC.
 4. **Memory-safe Rust core, heavily fuzzed.**
-   Built in Rust on top of [noodles](https://github.com/zaeleus/noodles) (with `libdeflate` for htslib-identical BGZF compression) and hardened with **74+ hours** (`4,462 min`) of `libFuzzer` across **52 parser/codec/CLI targets** — returning clean errors where legacy C code can crash or hang on malformed inputs.
+   Built in Rust on top of [noodles](https://github.com/zaeleus/noodles) (with `libdeflate` 1.27 for BGZF compression) and hardened with **74+ hours** (`4,462 min`) of `libFuzzer` across **52 parser/codec/CLI targets** — returning clean errors where legacy C code can crash or hang on malformed inputs.
 
 ---
 
@@ -42,16 +42,16 @@ pip install samx          # or: uv tool install samx
 Archives plus shell / PowerShell installers for all 6 targets are published on [GitHub Releases](https://github.com/ravishar313/samx/releases):
 ```sh
 # macOS / Linux
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/ravishar313/samx/releases/download/v0.1.0/samx-installer.sh | sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/ravishar313/samx/releases/download/v0.2.0/samx-installer.sh | sh
 ```
 ```powershell
 # Windows PowerShell
-powershell -ExecutionPolicy Bypass -c "irm https://github.com/ravishar313/samx/releases/download/v0.1.0/samx-installer.ps1 | iex"
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/ravishar313/samx/releases/download/v0.2.0/samx-installer.ps1 | iex"
 ```
 Direct archives are available for:
 - `x86_64-pc-windows-msvc` (native Windows `samx.exe`, zero runtime DLLs)
 - `aarch64-apple-darwin` & `x86_64-apple-darwin` (Apple Silicon & Intel macOS)
-- `x86_64-unknown-linux-musl` (11 MB static Linux binary for HPC / RHEL 8 / Rocky 8 / Ubuntu 20.04+)
+- `x86_64-unknown-linux-musl` (7.4 MiB static Linux binary for HPC / RHEL 8 / Rocky 8 / Ubuntu 20.04+)
 - `x86_64-unknown-linux-gnu` & `aarch64-unknown-linux-gnu`
 
 **From source** (requires Rust `>= 1.91.0` and a C compiler for `libdeflate`; MSVC build tools on Windows):
@@ -75,7 +75,7 @@ copy samx.exe samtools.exe
 ```
 
 When invoked under the name `samtools` or `samtools.exe` (case-insensitive):
-- `--version` reports `samtools 1.25` on line 1 and `Using samx 0.1.0 (htslib 1.25 compatible)` on line 2, while `@PG` header lines still record `samx` for honest provenance.
+- `--version` reports `samtools 1.25` on line 1 and `Using samx 0.2.0 (htslib 1.25 compatible)` on line 2, while `@PG` header lines still record `samx` for honest provenance.
 - `--version-only` prints `1.25+htslib-1.25`, matching `nf-core`, Snakemake, and MultiQC version parsers.
 - `samx help <subcommand>` (including aliases `fillmd`, `flag`, and `bam2fq`) prints subcommand usage cleanly.
 - Unix `SIGPIPE` and `BrokenPipe` are handled cleanly so shell pipelines like `| head` or `| grep -q` exit quietly without panic noise.
@@ -102,7 +102,9 @@ Representative workloads from [metrics/perf.json](metrics/perf.json) (default se
 | `sort` | Coordinate sort with disk spill | `23.81 s` | **`6.32 s`** | **`3.8×`** |
 | `mpileup` | 2M-read BAM with BAQ | `52.50 s` | **`16.77 s`** | **`3.1×`** |
 
-Full per-command numbers are in [metrics/scoreboard.md](metrics/scoreboard.md), [metrics/perf.json](metrics/perf.json), and [metrics/mem.json](metrics/mem.json).
+Full per-command `0.1.0` numbers are in [metrics/scoreboard.md](metrics/scoreboard.md), [metrics/perf.json](metrics/perf.json), and [metrics/mem.json](metrics/mem.json).
+
+`v0.2.0` builds on `0.1.0` with **31–45% smaller binaries** across all 6 targets, **1.3–2.2× faster** BAM writes, `sort`, `markdup`, and parallel SAM I/O, **1.23–1.90× faster** `mpileup` BAQ (depending on NEON vs AVX-512 width), **~12× faster** unfiltered BAM copies with opt-in `-O bam,reuse-blocks=1`, and **28–81% lower peak RAM** on the top 5 memory outliers (see [CHANGELOG.md](CHANGELOG.md)).
 
 ---
 
@@ -139,7 +141,7 @@ Tested end-to-end on Linux by placing `ln -s samx samtools` on `PATH` with **zer
 `samtools 1.25` is the behavioral specification, quirks included. Every test case in `tests/cases/` runs `samtools 1.25` inside a pinned Docker container (`reference/`) and compares `samx` against it:
 
 - **Text outputs:** SAM, `stats`, `mpileup`, `fastq`, `depth`, `coverage`, `flagstat`, `idxstats`, and other text outputs match **byte for byte**, along with exit codes and normalized stderr messages.
-- **Binary & compressed outputs:** BAM, SAM.gz, FASTQ.gz, and FASTA.gz BGZF streams match **byte for byte with or without `-@`** (htslib's `0xff00` block layout and `libdeflate` 1.14 levels; only SAM.gz on-the-fly `.csi` offsets differ under `-@`, matching `samtools`). CRAM outputs match by decoded content and are cross-read back by `samtools 1.25`.
+- **Binary & compressed outputs:** BAM, SAM.gz, FASTQ.gz, and FASTA.gz BGZF streams match **byte for byte after decompression** with or without `-@` (htslib's `0xff00` block layout and `libdeflate` 1.27.1; raw compressed bytes are also identical to `samtools 1.25` on large BAMs at levels 0, 1, and 6, while tiny blocks and `-l 9` compress slightly smaller than `libdeflate` 1.14). CRAM outputs match by decoded content and are cross-read back by `samtools 1.25`.
 - **Coverage:** **8,768 / 8,768** cases pass across all 81 suites on Linux (with bidirectional `--cross-read` and **907 / 907** in-scope flags covered) and Windows 11. macOS (Apple Silicon & Intel) passes 8,767 / 8,768 (one `mpileup` case needing ~62 GB RAM is omitted on 48 GB machines). On Windows, the large test tier (12 GB BAM, 15 GB CRAM, GRCh38), pipes between `samx` processes, >4 GB BAMs, >260-character paths, CRLF text inputs, and duplicate-marking pipelines also match `samtools`.
 
 The **14 deliberate differences** (`samx`'s own `@PG` line, clean errors where `samtools` crashes or hangs, etc.) are documented in [KNOWN_DIFFERENCES.md](KNOWN_DIFFERENCES.md).
