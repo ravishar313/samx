@@ -416,13 +416,64 @@ pub fn bed2amplicon(
     Ok(max_right)
 }
 
+/// Entries per page of a [`Table`].
+const PAGE_BITS: usize = 12;
+const PAGE: usize = 1 << PAGE_BITS;
+
+/// A position-to-amplicon table: -1 everywhere except where [`Table::fill`] set something. Pages
+/// of [`PAGE`] entries exist only once something other than -1 is written to them, so a table
+/// over a long reference costs only the pages around the primers (samtools' flat `int` tables
+/// take 4 bytes a base).
+#[derive(Default)]
+pub struct Table {
+    pages: Vec<Option<Box<[i32]>>>,
+}
+
+impl Table {
+    #[inline]
+    fn get(&self, i: i64) -> i32 {
+        if i < 0 {
+            return -1;
+        }
+        let i = i as usize;
+        match self.pages.get(i >> PAGE_BITS) {
+            Some(Some(p)) => p[i & (PAGE - 1)],
+            _ => -1,
+        }
+    }
+
+    /// Set entries `lo..hi` to `v`.
+    fn fill(&mut self, lo: usize, hi: usize, v: i32) {
+        let mut at = lo;
+        while at < hi {
+            let pi = at >> PAGE_BITS;
+            let stop = hi.min((pi + 1) << PAGE_BITS);
+            if pi >= self.pages.len() {
+                if v == -1 {
+                    // Nothing past the last page holds anything else.
+                    return;
+                }
+                self.pages.resize_with(pi + 1, || None);
+            }
+            let slot = &mut self.pages[pi];
+            if slot.is_none() && v != -1 {
+                *slot = Some(vec![-1i32; PAGE].into_boxed_slice());
+            }
+            if let Some(p) = slot {
+                p[at & (PAGE - 1)..(at & (PAGE - 1)) + (stop - at)].fill(v);
+            }
+            at = stop;
+        }
+    }
+}
+
 /// The position-to-amplicon tables (`pos2start`, `pos2end`): shared by all references and
-/// files and re-filled for each new reference, as in samtools. They only grow, and positions
-/// at or past the current reference's length keep what an earlier, longer reference left.
+/// files and re-filled for each new reference, as in samtools. Positions at or past the current
+/// reference's length keep what an earlier, longer reference left.
 #[derive(Default)]
 pub struct Lookup {
-    pub start: Vec<i32>,
-    pub end: Vec<i32>,
+    pub start: Table,
+    pub end: Table,
     /// Where the tables may hold something other than -1: `(end table, lo, hi)` index ranges
     /// set by earlier calls. samtools refills `[0, len)` with -1 each time; samx clears these.
     set: Vec<(bool, usize, usize)>,
@@ -432,11 +483,6 @@ impl Lookup {
     /// `initialise_amp_pos_lookup`
     pub fn init(&mut self, args: &Args, r: &Ref) {
         let max_len = r.len;
-        let want = (max_len + 1).max(0) as usize;
-        if want > self.start.len() {
-            self.start.resize(want, -1);
-            self.end.resize(want, -1);
-        }
         // Positions below the reference length go back to -1; past it they keep what an
         // earlier, longer reference left.
         let n = max_len.max(0) as usize;
@@ -449,7 +495,7 @@ impl Lookup {
             };
             let h = hi.min(n);
             if lo < h {
-                tab[lo..h].fill(-1);
+                tab.fill(lo, h, -1);
             }
             if hi > n {
                 kept.push((is_end, lo.max(n), hi));
@@ -469,7 +515,7 @@ impl Lookup {
                     let hi = p0.saturating_add(d).min(max_len);
                     if lo <= hi {
                         // 1-based lo..=hi
-                        tab[(lo - 1) as usize..hi as usize].fill(i as i32);
+                        tab.fill((lo - 1) as usize, hi as usize, i as i32);
                         self.set.push((is_end, (lo - 1) as usize, hi as usize));
                     }
                 }
@@ -478,11 +524,8 @@ impl Lookup {
     }
 
     #[inline]
-    fn get(t: &[i32], i: i64) -> i32 {
-        if i < 0 {
-            return -1;
-        }
-        t.get(i as usize).copied().unwrap_or(-1)
+    fn get(t: &Table, i: i64) -> i32 {
+        t.get(i)
     }
 }
 

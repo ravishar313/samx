@@ -212,7 +212,7 @@ Jarek Duda's paper: http://arxiv.org/abs/1311.2540
 | lexical-write-integer | 1.0.6 | MIT/Apache-2.0 |
 | libbz2-rs-sys | 0.2.7 | bzip2-1.0.6 |
 | libc | 0.2.191 | MIT OR Apache-2.0 |
-| libdeflate-sys | 0.11.0 | Apache-2.0 |
+| libdeflate-sys | 1.27.1 | Apache-2.0 |
 | libmimalloc-sys | 0.1.49 | MIT |
 | linux-raw-sys | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | lock_api | 0.4.14 | MIT OR Apache-2.0 |
@@ -525,7 +525,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-**Used by:** bit-vec 0.10.2, bitflags 2.13.2, block-buffer 0.12.1, bstr 1.14.0, bzip2 0.6.1, cfg-if 1.0.5, const-oid 0.10.3, cpufeatures 0.3.1, crossbeam-channel 0.5.17, crossbeam-deque 0.8.8, crossbeam-epoch 0.9.21, crossbeam-utils 0.8.23, crypto-common 0.2.2, digest 0.11.3, either 1.19.0, equivalent 1.0.3, errno 0.3.15, flate2 1.1.11, hashbrown 0.17.2, hybrid-array 0.4.15, indexmap 2.14.2, lexical-core 1.0.6, lexical-parse-float 1.0.6, lexical-parse-integer 1.0.6, lexical-util 1.0.7, lexical-write-float 1.0.6, lexical-write-integer 1.0.6, libdeflate-sys 0.11.0, linux-raw-sys 0.12.1, lock_api 0.4.14, log 0.4.35, lzma-rust2 0.26.0, md-5 0.11.0, parking_lot 0.12.5, parking_lot_core 0.9.12, rayon 1.12.0, rayon-core 1.13.0, regex 1.13.2, regex-automata 0.4.19, regex-syntax 0.8.12, rustix 1.1.6, scopeguard 1.2.0, sha2 0.11.3, signal-hook 0.3.18, signal-hook-mio 0.2.5, signal-hook-registry 1.4.9, smallvec 1.16.6
+**Used by:** bit-vec 0.10.2, bitflags 2.13.2, block-buffer 0.12.1, bstr 1.14.0, bzip2 0.6.1, cfg-if 1.0.5, const-oid 0.10.3, cpufeatures 0.3.1, crossbeam-channel 0.5.17, crossbeam-deque 0.8.8, crossbeam-epoch 0.9.21, crossbeam-utils 0.8.23, crypto-common 0.2.2, digest 0.11.3, either 1.19.0, equivalent 1.0.3, errno 0.3.15, flate2 1.1.11, hashbrown 0.17.2, hybrid-array 0.4.15, indexmap 2.14.2, lexical-core 1.0.6, lexical-parse-float 1.0.6, lexical-parse-integer 1.0.6, lexical-util 1.0.7, lexical-write-float 1.0.6, lexical-write-integer 1.0.6, libdeflate-sys 1.27.1, linux-raw-sys 0.12.1, lock_api 0.4.14, log 0.4.35, lzma-rust2 0.26.0, md-5 0.11.0, parking_lot 0.12.5, parking_lot_core 0.9.12, rayon 1.12.0, rayon-core 1.13.0, regex 1.13.2, regex-automata 0.4.19, regex-syntax 0.8.12, rustix 1.1.6, scopeguard 1.2.0, sha2 0.11.3, signal-hook 0.3.18, signal-hook-mio 0.2.5, signal-hook-registry 1.4.9, smallvec 1.16.6
 
 ```text
 Apache License
@@ -2769,10 +2769,11 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-**Used by:** libdeflate-sys 0.11.0 (`libdeflate/COPYING`)
+**Used by:** libdeflate-sys 1.27.1 (`libdeflate/COPYING`)
 
 ```text
 Copyright 2016 Eric Biggers
+Copyright 2024 Google LLC
 
 Permission is hereby granted, free of charge, to any person
 obtaining a copy of this software and associated documentation files

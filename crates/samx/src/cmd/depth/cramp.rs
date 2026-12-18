@@ -116,7 +116,11 @@ fn decode(container: &Container, sh: &Shared, sink: &mut dyn Sink) -> io::Result
             let tid = raw.tid();
             if sh.fetch_refs && tid >= 0 && last_tid != Some(tid) {
                 if let Some((name, _)) = sh.header.reference_sequences().get_index(tid as usize) {
-                    sh.repo.get(name.as_ref()).transpose()?;
+                    // One base through `get_range`: an indexed FASTA answers from its `.fai`
+                    // without reading (or caching) the whole sequence, and anything it cannot
+                    // answer that way (not indexed, a `.fai` claiming more than the file holds)
+                    // loads the whole sequence exactly as before.
+                    sh.repo.get_range(name.as_ref(), 1, 1).transpose()?;
                 }
                 last_tid = Some(tid);
             }
@@ -210,6 +214,40 @@ impl fasta::repository::Adapter for FastRef {
             self.served.insert(name.to_vec());
         }
         Some(r)
+    }
+
+    /// The `.fai` length of a sequence of an uncompressed FASTA, so that
+    /// `Repository::get_range` reads a slice's span only (as `samx_core`'s adapter does).
+    fn length(&mut self, name: &[u8]) -> Option<usize> {
+        self.file.as_ref()?;
+        let rec = self
+            .reader
+            .index()
+            .as_ref()
+            .iter()
+            .find(|r| r.name() == name)?;
+        usize::try_from(rec.length()).ok()
+    }
+
+    /// Bases `start..end` of a listed sequence with regular lines, as `get` returns
+    /// them; `None` (irregular lines, a short file) makes the caller load the whole sequence.
+    fn get_range(&mut self, name: &[u8], start: usize, end: usize) -> Option<io::Result<Vec<u8>>> {
+        let file = self.file.as_mut()?;
+        let rec = self
+            .reader
+            .index()
+            .as_ref()
+            .iter()
+            .find(|r| r.name() == name)?;
+        read_range(
+            file,
+            rec.position(),
+            rec.length(),
+            rec.line_base_count().get(),
+            rec.line_width().get(),
+            (start as u64, end as u64),
+        )
+        .map(Ok)
     }
 }
 
@@ -313,6 +351,24 @@ fn read_regular(file: &mut File, offset: u64, len: u64, lb: u64, lw: u64) -> Opt
     Some(buf)
 }
 
+/// The line end of a sequence's layout (`lw - lb` bytes), if the layout can be read by
+/// [`fill_window`]: bases exist and the file holds at least as many bytes as there are bases.
+fn window_layout(file: &File, offset: u64, len: u64, lb: u64, lw: u64) -> Option<&'static [u8]> {
+    let term: &[u8] = match lw.checked_sub(lb)? {
+        1 => b"\n",
+        2 => b"\r\n",
+        _ => return None,
+    };
+    if len == 0 || lb == 0 {
+        return None;
+    }
+    // The bases need at least as many bytes as there are bases.
+    if offset.checked_add(len)? > file.metadata().ok()?.len() {
+        return None;
+    }
+    Some(term)
+}
+
 /// The first `end` bases of a sequence of `len` bases (laid out as in [`read_regular`]) holding
 /// only bases `beg..end`, read by the `.fai` layout as htslib reads a slice's reference span
 /// (`cram_get_ref`); the bases before `beg` are zeros that are never written, so they cost no page
@@ -329,24 +385,59 @@ fn read_window(
     lw: u64,
     (beg, end): (u64, u64),
 ) -> Option<Vec<u8>> {
-    let term: &[u8] = match lw.checked_sub(lb)? {
-        1 => b"\n",
-        2 => b"\r\n",
-        _ => return None,
-    };
-    if len == 0 || lb == 0 {
-        return None;
-    }
-    // The bases need at least as many bytes as there are bases.
-    if offset.checked_add(len)? > file.metadata().ok()?.len() {
-        return None;
-    }
+    let term = window_layout(file, offset, len, lb, lw)?;
     let end = end.min(len);
     let beg = beg.min(end);
     if beg == end {
         return Some(vec![0u8; usize::try_from(len).ok()?]);
     }
     let mut seq = vec![0u8; usize::try_from(end).ok()?];
+    fill_window(file, offset, len, (lb, lw), term, (beg, end), 0, &mut seq)?;
+    Some(seq)
+}
+
+/// Bases `beg..end` (0-based, half-open, `beg < end <= len`) of a sequence laid out as in
+/// [`read_regular`], read by the `.fai` layout as [`read_window`] does but into a vector of just
+/// those bases. `None` as for [`read_window`], and for a range outside the sequence.
+fn read_range(
+    file: &mut File,
+    offset: u64,
+    len: u64,
+    lb: u64,
+    lw: u64,
+    (beg, end): (u64, u64),
+) -> Option<Vec<u8>> {
+    let term = window_layout(file, offset, len, lb, lw)?;
+    if beg >= end || end > len {
+        return None;
+    }
+    let mut seq = vec![0u8; usize::try_from(end - beg).ok()?];
+    fill_window(
+        file,
+        offset,
+        len,
+        (lb, lw),
+        term,
+        (beg, end),
+        usize::try_from(beg).ok()?,
+        &mut seq,
+    )?;
+    Some(seq)
+}
+
+/// Read the lines holding bases `beg..end` (`beg < end <= len`) and write those bases to `out`,
+/// where `out[0]` is base `base`. `None` if a line is not as the layout says.
+#[allow(clippy::too_many_arguments)]
+fn fill_window(
+    file: &mut File,
+    offset: u64,
+    len: u64,
+    (lb, lw): (u64, u64),
+    term: &[u8],
+    (beg, end): (u64, u64),
+    base: usize,
+    out: &mut [u8],
+) -> Option<()> {
     let (first, last) = (beg / lb, (end - 1) / lb);
     let last_bases = lb.min(len - last * lb);
     // Lines `first..=last`, each with its line end except the last.
@@ -367,9 +458,9 @@ fn read_window(
         }
         let at = (i as usize) * lb;
         let (from, to) = ((beg as usize).max(at), (end as usize).min(at + n));
-        seq[from..to].copy_from_slice(&bases[from - at..to - at]);
+        out[from - base..to - base].copy_from_slice(&bases[from - at..to - at]);
     }
-    Some(seq)
+    Some(())
 }
 
 /// The reference spans the containers of a region query need: every `.crai` entry of a container
@@ -669,6 +760,12 @@ mod tests {
             let whole = read_regular(&mut f, off, 23, 5, lw).unwrap();
             assert_eq!(whole, bases);
             for (beg, end) in [(0, 23), (0, 1), (3, 12), (5, 10), (9, 11), (20, 40), (7, 7)] {
+                let r = read_range(&mut f, off, 23, 5, lw, (beg, end));
+                if beg < end && end <= 23 {
+                    assert_eq!(r.as_deref(), Some(&bases[beg as usize..end as usize]));
+                } else {
+                    assert!(r.is_none());
+                }
                 let w = read_window(&mut f, off, 23, 5, lw, (beg, end)).unwrap();
                 // Up to the window's end; an empty window keeps the whole length.
                 let n = if beg == end { 23 } else { end.min(23) as usize };

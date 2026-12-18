@@ -1,7 +1,6 @@
 //! `.fai` index: building from FASTA/FASTQ (`fai_build_core`), reading (`fai_read`) and writing
 //! (`fai_save`), ported from htslib 1.25 `faidx.c` including its quirks.
 
-use std::collections::HashMap;
 use std::io::Write;
 use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -53,10 +52,9 @@ pub enum Format {
     Fastq,
 }
 
-/// One `faidx1_t`.
+/// One `faidx1_t` (the name is kept by the [`Index`], see [`Index::name`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
-    pub name: Vec<u8>,
     pub len: u64,
     /// Bytes to skip at the end of each line (line terminator size).
     pub line_extra: u32,
@@ -66,11 +64,31 @@ pub struct Entry {
     pub qual_offset: u64,
 }
 
+/// An empty slot of the name table.
+const EMPTY: u32 = u32::MAX;
+
+/// FNV-1a of a name, mixed so that the low bits (the table slot) depend on every byte.
+fn hash_name(name: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in name {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^= h >> 32;
+    h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    h ^ (h >> 29)
+}
+
+/// The entries of a `.fai` and the lookup by name. Every name is stored once, in one buffer
+/// (`names`, ending at `name_ends[i]` for entry `i`); `table` is an open-addressed hash table of
+/// entry numbers over those names (at most half full, so a probe always ends).
 #[derive(Debug, Default)]
 pub struct Index {
     pub format: Option<Format>,
     pub entries: Vec<Entry>,
-    map: HashMap<Vec<u8>, usize>,
+    names: Vec<u8>,
+    name_ends: Vec<u64>,
+    table: Vec<u32>,
 }
 
 impl Index {
@@ -78,12 +96,58 @@ impl Index {
         Self::default()
     }
 
+    /// The name of entry `i`.
+    pub fn name(&self, i: usize) -> &[u8] {
+        let lo = if i == 0 {
+            0
+        } else {
+            self.name_ends[i - 1] as usize
+        };
+        &self.names[lo..self.name_ends[i] as usize]
+    }
+
     pub fn id(&self, name: &[u8]) -> Option<usize> {
-        self.map.get(name).copied()
+        if self.table.is_empty() {
+            return None;
+        }
+        let mask = self.table.len() - 1;
+        let mut slot = hash_name(name) as usize & mask;
+        loop {
+            let e = self.table[slot];
+            if e == EMPTY {
+                return None;
+            }
+            if self.name(e as usize) == name {
+                return Some(e as usize);
+            }
+            slot = (slot + 1) & mask;
+        }
     }
 
     pub fn get(&self, name: &[u8]) -> Option<&Entry> {
         self.id(name).map(|i| &self.entries[i])
+    }
+
+    /// Double the table (at least 16 slots) and enter every name again.
+    fn grow(&mut self) {
+        let len = (self.table.len() * 2).max(16);
+        let mask = len - 1;
+        let mut table = vec![EMPTY; len];
+        for i in 0..self.entries.len() {
+            let mut slot = hash_name(self.name(i)) as usize & mask;
+            while table[slot] != EMPTY {
+                slot = (slot + 1) & mask;
+            }
+            table[slot] = i as u32;
+        }
+        self.table = table;
+    }
+
+    /// Give back the spare capacity of the growing buffers (after the last insert).
+    fn shrink(&mut self) {
+        self.entries.shrink_to_fit();
+        self.names.shrink_to_fit();
+        self.name_ends.shrink_to_fit();
     }
 
     /// `fai_insert_index`. Duplicates are ignored with a warning.
@@ -118,7 +182,7 @@ impl Index {
             );
             return Err(());
         }
-        if self.map.contains_key(name) {
+        if self.id(name).is_some() {
             log_warning(
                 "fai_insert_index",
                 format!(
@@ -128,9 +192,25 @@ impl Index {
             );
             return Ok(());
         }
-        self.map.insert(name.to_vec(), self.entries.len());
+        let Some(id) = u32::try_from(self.entries.len())
+            .ok()
+            .filter(|&i| i != EMPTY)
+        else {
+            log_error("fai_insert_index", "Too many sequences");
+            return Err(());
+        };
+        if (self.entries.len() + 1) * 2 > self.table.len() {
+            self.grow();
+        }
+        let mask = self.table.len() - 1;
+        let mut slot = hash_name(name) as usize & mask;
+        while self.table[slot] != EMPTY {
+            slot = (slot + 1) & mask;
+        }
+        self.table[slot] = id;
+        self.names.extend_from_slice(name);
+        self.name_ends.push(self.names.len() as u64);
         self.entries.push(Entry {
-            name: name.to_vec(),
             len,
             line_extra: (line_len - line_blen) as u32,
             line_blen,
@@ -142,8 +222,8 @@ impl Index {
 
     /// `fai_save`.
     pub fn save(&self, w: &mut impl Write, fasta: bool) -> std::io::Result<()> {
-        for e in &self.entries {
-            w.write_all(&e.name)?;
+        for (i, e) in self.entries.iter().enumerate() {
+            w.write_all(self.name(i))?;
             let width = e.line_blen + u64::from(e.line_extra);
             if fasta {
                 writeln!(
@@ -270,6 +350,7 @@ pub fn read_fai(data: &[u8], fname: &str, format: Format) -> Result<Index, ()> {
             lnum += 1;
         }
     }
+    idx.shrink();
     Ok(idx)
 }
 
@@ -564,6 +645,7 @@ pub fn build_core(r: &mut ByteReader) -> Result<Index, ()> {
         return Err(());
     }
     idx.format = Some(fmt);
+    idx.shrink();
     Ok(idx)
 }
 
@@ -589,7 +671,10 @@ mod tests {
     fn read_fai_basic() {
         let i = read_fai(b"chr1\t10\t6\t5\t6\nchr2 4 30 4 5\r\n", "x", Format::Fasta).unwrap();
         assert_eq!(i.entries.len(), 2);
-        assert_eq!(i.entries[1].name, b"chr2");
+        assert_eq!(i.name(1), b"chr2");
+        assert_eq!(i.id(b"chr1"), Some(0));
+        assert_eq!(i.id(b"chr2"), Some(1));
+        assert_eq!(i.id(b"chr3"), None);
         assert!(read_fai(b"chr1\t10\t6\t5\n", "x", Format::Fastq).is_err());
         assert!(read_fai(b"\n", "x", Format::Fasta).is_err());
         assert!(read_fai(b"a\t1\t2\t5\t3\n", "x", Format::Fasta).is_err()); // width < bases

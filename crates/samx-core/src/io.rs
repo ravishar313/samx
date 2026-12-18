@@ -673,6 +673,7 @@ impl AlignmentReader {
     /// (always core-only decoding, whatever the reader's `minimal`: no names, bases,
     /// qualities, tags or CIGARs, and no reference). `f` returns `Ok(false)` to stop. `None` when the input is
     /// not CRAM, else whether every record was visited.
+    #[inline]
     pub fn for_each_cram_core<F>(
         &mut self,
         header: &sam::Header,
@@ -681,6 +682,14 @@ impl AlignmentReader {
     where
         F: FnMut(i32, i32, u16, u8) -> io::Result<bool>,
     {
+        self.for_each_cram_core_dyn(header, &mut f)
+    }
+
+    fn for_each_cram_core_dyn(
+        &mut self,
+        header: &sam::Header,
+        f: &mut dyn FnMut(i32, i32, u16, u8) -> io::Result<bool>,
+    ) -> io::Result<Option<bool>> {
         use sam::alignment::Record as _;
 
         let Inner::Cram(r) = &mut self.inner else {
@@ -715,6 +724,7 @@ impl AlignmentReader {
     /// Every CRAM record in file order as a raw BAM record (see [`crate::raw::cram`]). `f`
     /// returns `Ok(false)` to stop. `None` when the input is not CRAM, else whether every
     /// record was visited.
+    #[inline]
     pub fn for_each_raw_cram<F>(
         &mut self,
         header: &sam::Header,
@@ -723,6 +733,14 @@ impl AlignmentReader {
     where
         F: FnMut(&[u8]) -> io::Result<bool>,
     {
+        self.for_each_raw_cram_dyn(header, &mut f)
+    }
+
+    pub(crate) fn for_each_raw_cram_dyn(
+        &mut self,
+        header: &sam::Header,
+        f: &mut dyn FnMut(&[u8]) -> io::Result<bool>,
+    ) -> io::Result<Option<bool>> {
         let Inner::Cram(r) = &mut self.inner else {
             return Ok(None);
         };
@@ -792,10 +810,19 @@ impl AlignmentReader {
     /// takes handed over as the raw BAM record noodles' BAM writer would make of it
     /// ([`SamRecord::Raw`]); every other line is read exactly as `for_each_record` reads it
     /// ([`SamRecord::Buf`]). `Ok(false)` (nothing read) for other formats.
+    #[inline]
     pub fn for_each_sam<F>(&mut self, header: &sam::Header, mut f: F) -> io::Result<bool>
     where
         F: FnMut(SamRecord<'_>) -> io::Result<bool>,
     {
+        self.for_each_sam_dyn(header, &mut f)
+    }
+
+    fn for_each_sam_dyn(
+        &mut self,
+        header: &sam::Header,
+        f: &mut dyn FnMut(SamRecord<'_>) -> io::Result<bool>,
+    ) -> io::Result<bool> {
         let body: &mut dyn BufRead = match &mut self.inner {
             Inner::Sam(r) => r.get_mut(),
             Inner::SamGz(r) => r.get_mut(),
@@ -861,10 +888,19 @@ impl AlignmentReader {
     }
 
     /// Visit every record in file order. `f` returns `Ok(false)` to stop early.
+    #[inline]
     pub fn for_each_record<F>(&mut self, header: &sam::Header, mut f: F) -> io::Result<()>
     where
         F: FnMut(&RecordBuf) -> io::Result<bool>,
     {
+        self.for_each_record_dyn(header, &mut f)
+    }
+
+    pub(crate) fn for_each_record_dyn(
+        &mut self,
+        header: &sam::Header,
+        f: &mut dyn FnMut(&RecordBuf) -> io::Result<bool>,
+    ) -> io::Result<()> {
         let mut record = RecordBuf::default();
         let lineno = &mut self.sam_lines;
         let filter = match self.inner {
