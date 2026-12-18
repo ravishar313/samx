@@ -372,6 +372,10 @@ pub(super) fn try_run(
     let Ok(mut file) = samx_core::io::open_file(&s.fn_in) else {
         return Ok(None);
     };
+    #[cfg(windows)]
+    if !samx_core::io::is_disk_file(&file) {
+        return Ok(None);
+    }
     let seekable = file.metadata().is_ok_and(|m| m.is_file())
         && file.seek(SeekFrom::Start(start >> 16)).is_ok();
     if !seekable {
