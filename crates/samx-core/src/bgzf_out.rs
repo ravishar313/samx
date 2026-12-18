@@ -21,6 +21,9 @@ use crate::index::IdxFormat;
 use crate::index::deflate::{Compressor, crc32};
 use crate::io::Output;
 
+/// Reads BGZF blocks both raw and inflated, for [`BgzfWriter::write_raw_block`].
+pub use crate::index::bgzf::RawBlockReader;
+
 /// `BGZF_BLOCK_SIZE`
 pub const BLOCK_SIZE: usize = 0xff00;
 const MAX_BLOCK_SIZE: usize = 0x10000;
@@ -211,9 +214,12 @@ enum Mode {
 
 struct Job {
     seq: u64,
+    /// The block's content, or the whole compressed block when `pre` is set.
     data: Vec<u8>,
     entries: Vec<IdxEntry>,
     init: Option<IdxParams>,
+    /// `data` is an already compressed block with this many uncompressed bytes.
+    pre: Option<usize>,
 }
 
 struct Done {
@@ -235,6 +241,9 @@ pub struct BgzfWriter {
     block: Vec<u8>,
     entries: Vec<IdxEntry>,
     init: Option<IdxParams>,
+    /// While a block is being passed on as it is ([`Self::write_raw_block`]): the offset
+    /// [`Self::push_index`] records instead of the (empty) current block's length.
+    raw_off: Option<u32>,
     seq: u64,
     mode: Mode,
 }
@@ -272,16 +281,22 @@ impl BgzfWriter {
                                     Err(_) => return,
                                 };
                                 let Ok(job) = job else { return };
-                                let ulen = job.data.len();
-                                let mut out = comp_pool.get();
-                                let res = if ulen == 0 {
-                                    out.clear();
-                                    Ok(out)
-                                } else {
-                                    compress_block(&mut comp, level, &job.data, &mut out)
-                                        .map(|()| out)
+                                let (res, ulen) = match job.pre {
+                                    Some(ulen) => (Ok(job.data), ulen),
+                                    None => {
+                                        let ulen = job.data.len();
+                                        let mut out = comp_pool.get();
+                                        let res = if ulen == 0 {
+                                            out.clear();
+                                            Ok(out)
+                                        } else {
+                                            compress_block(&mut comp, level, &job.data, &mut out)
+                                                .map(|()| out)
+                                        };
+                                        raw_pool.put(job.data);
+                                        (res, ulen)
+                                    }
                                 };
-                                raw_pool.put(job.data);
                                 if dtx
                                     .send(Done {
                                         seq: job.seq,
@@ -385,6 +400,7 @@ impl BgzfWriter {
             block: Vec::with_capacity(BLOCK_SIZE),
             entries: Vec::new(),
             init: None,
+            raw_off: None,
             seq: 0,
             mode,
         }
@@ -411,6 +427,7 @@ impl BgzfWriter {
                     data,
                     entries,
                     init,
+                    pre: None,
                 };
                 self.seq += 1;
                 let sent = jobs.as_ref().is_some_and(|j| j.send(job).is_ok());
@@ -465,8 +482,46 @@ impl BgzfWriter {
             beg,
             end,
             mapped,
-            off: self.block.len() as u32,
+            off: self.raw_off.unwrap_or(self.block.len() as u32),
         });
+    }
+
+    /// Before the [`Self::push_index`] calls for the records of a block that follows as
+    /// [`Self::write_raw_block`]: `off` is the offset in that block just past the record. The
+    /// pending block must have been flushed first ([`Self::flush`]), so the entries are not
+    /// attached to it. [`Self::write_raw_block`] clears it.
+    pub fn set_raw_offset(&mut self, off: usize) {
+        self.raw_off = Some(off as u32);
+    }
+
+    /// Write `raw_block`, a whole compressed BGZF block (header and footer included) holding
+    /// `ulen` uncompressed bytes, as it is: no recompression, same order and (threaded or not)
+    /// same address bookkeeping as a block this writer compressed. Any pending data is flushed
+    /// first, so the block is not merged with it. Index entries pushed since the last flush
+    /// (see [`Self::set_raw_offset`]) belong to this block.
+    pub fn write_raw_block(&mut self, raw_block: Vec<u8>, ulen: usize) -> io::Result<()> {
+        self.flush()?;
+        self.raw_off = None;
+        let entries = std::mem::take(&mut self.entries);
+        let init = self.init.take();
+        match &mut self.mode {
+            Mode::Single { sink, .. } => sink.put(&raw_block, ulen, &entries, init),
+            Mode::Multi { jobs, .. } => {
+                let job = Job {
+                    seq: self.seq,
+                    data: raw_block,
+                    entries,
+                    init,
+                    pre: Some(ulen),
+                };
+                self.seq += 1;
+                if jobs.as_ref().is_some_and(|j| j.send(job).is_ok()) {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("BGZF compression threads stopped"))
+                }
+            }
+        }
     }
 
     /// Flush, finish the index (`sam_idx_save`), write the EOF block and flush the sink.
@@ -557,5 +612,122 @@ mod tests {
             assert_eq!(&out[..3], b"hdr");
             assert_eq!(&out[3..], data, "skip {skip}");
         }
+    }
+
+    /// 100-byte "records" whose index entries are `(0, i * 100, i * 100 + 100)`.
+    fn rec(i: usize) -> Vec<u8> {
+        (0..100).map(|k| ((i * 31 + k * 7) % 253) as u8).collect()
+    }
+
+    const N_RECS: usize = 5000;
+    const PARAMS: IdxParams = IdxParams {
+        fmt: IdxFormat::Bai,
+        n_refs: 1,
+        min_shift: 14,
+        n_lvls: 5,
+        amend: true,
+    };
+
+    fn write_rec(w: &mut BgzfWriter, i: usize) {
+        w.flush_try(100).unwrap();
+        w.write(&rec(i)).unwrap();
+        w.push_index(0, (i * 100) as i64, (i * 100 + 100) as i64, true);
+    }
+
+    fn finish(w: BgzfWriter, buf: &Arc<Mutex<Vec<u8>>>) -> (Vec<u8>, Vec<u8>) {
+        let idx = w.finish().unwrap().index.unwrap().unwrap().serialize();
+        let out = buf.lock().unwrap().clone();
+        (out, idx)
+    }
+
+    /// Records written the usual way, with an index: the stream and the index to compare with.
+    fn plain_with_index(threads: usize) -> (Vec<u8>, Vec<u8>) {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let mut w = BgzfWriter::new(Box::new(Shared(Arc::clone(&buf))), -1, threads);
+        w.write(b"header-----").unwrap();
+        w.flush().unwrap();
+        w.start_index(PARAMS);
+        for i in 0..N_RECS {
+            write_rec(&mut w, i);
+        }
+        finish(w, &buf)
+    }
+
+    /// The same, but every other block of `plain` is copied as it is (with its index entries)
+    /// and the others are written again.
+    fn reusing(plain: &[u8], threads: usize) -> (Vec<u8>, Vec<u8>) {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let mut w = BgzfWriter::new(Box::new(Shared(Arc::clone(&buf))), -1, threads);
+        let mut blocks = RawBlockReader::new(plain, 0);
+        let (_, head) = blocks.next_block().unwrap().unwrap();
+        assert_eq!(head, b"header-----");
+        w.write(&head).unwrap();
+        w.flush().unwrap();
+        w.start_index(PARAMS);
+        let (mut next, mut n_blocks, mut reused) = (0, 0, 0);
+        while let Some((raw, data)) = blocks.next_block().unwrap() {
+            assert_eq!(data.len() % 100, 0);
+            let n = data.len() / 100;
+            if n_blocks % 2 == 0 {
+                w.flush().unwrap();
+                for k in 0..n {
+                    w.set_raw_offset((k + 1) * 100);
+                    let i = next + k;
+                    w.push_index(0, (i * 100) as i64, (i * 100 + 100) as i64, true);
+                }
+                w.write_raw_block(raw, data.len()).unwrap();
+                reused += 1;
+            } else {
+                for k in 0..n {
+                    assert_eq!(data[k * 100..k * 100 + 100], rec(next + k)[..]);
+                    write_rec(&mut w, next + k);
+                }
+            }
+            next += n;
+            n_blocks += 1;
+        }
+        assert_eq!(next, N_RECS);
+        assert!(reused >= 3, "{reused} reused blocks");
+        finish(w, &buf)
+    }
+
+    #[test]
+    fn raw_blocks_keep_bytes_and_index() {
+        for threads in [1, 3] {
+            let (plain, plain_idx) = plain_with_index(threads);
+            let (out, idx) = reusing(&plain, threads);
+            assert_eq!(out, plain, "threads {threads}");
+            assert_eq!(idx, plain_idx, "threads {threads}");
+        }
+    }
+
+    #[test]
+    fn raw_block_reader_threads_match_single() {
+        let (plain, _) = plain_with_index(1);
+        let mut one = RawBlockReader::new(&plain[..], 0);
+        let mut many = RawBlockReader::with_threads(std::io::Cursor::new(plain.clone()), 0, 4);
+        let mut n = 0;
+        while let Some(a) = one.next_block().unwrap() {
+            assert_eq!(many.next_block().unwrap(), Some(a));
+            n += 1;
+        }
+        assert!(n > 5);
+        assert!(many.next_block().unwrap().is_none());
+        // A cut stream fails after the blocks before the cut, in both.
+        let cut = plain[..plain.len() / 2].to_vec();
+        let first = |threads: usize| {
+            let mut r = RawBlockReader::with_threads(std::io::Cursor::new(cut.clone()), 0, threads);
+            let mut ok = 0;
+            loop {
+                match r.next_block() {
+                    Ok(Some(_)) => ok += 1,
+                    Ok(None) => return (ok, None),
+                    Err(e) => return (ok, Some(e.to_string())),
+                }
+            }
+        };
+        let (ok, err) = first(1);
+        assert!(ok > 0);
+        assert_eq!(first(4), (ok, err));
     }
 }

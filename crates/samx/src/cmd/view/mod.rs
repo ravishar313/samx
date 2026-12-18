@@ -8,6 +8,8 @@ pub mod fuzzing;
 mod getopt;
 mod opts;
 mod pairs;
+mod reuse;
+mod sam_par;
 pub(crate) mod util;
 
 use std::io::Write;
@@ -662,6 +664,11 @@ fn run_inner(argv: &[String]) -> Result<u8, Exit> {
         s.subsam_seed = util::glibc_first_rand(s.subsam_seed);
     }
 
+    // `--output-fmt-option reuse-blocks=1` (opt in): BAM to BAM, passing on untouched blocks.
+    if let Some(ret) = reuse::try_run(&s, &mut header, &mut reader, &regions)? {
+        return Ok(ret);
+    }
+
     let mut out = None;
     let mut un_out = None;
     // `--write-index` names of the BAM / SAM.gz outputs' indexes (`auto_index`).
@@ -1066,6 +1073,14 @@ fn run_records(
             })
             .map_err(|e| region_fail(e, ctx.last_tid))?;
         }
+    } else if sequential
+        && raw
+        && ropts.threads > 1
+        && reader.bam_stream().is_some()
+        && in_filter.is_none()
+        && sam_par::eligible(&mut ctx)
+    {
+        sam_par::run(reader, &mut ctx, n_targets, ropts.threads).map_err(fail)?;
     } else if sequential && raw && reader.bam_stream().is_some() {
         let mut rec = Vec::new();
         while let Some(more) = reader.next_raw_bam(n_targets, &mut rec)

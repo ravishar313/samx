@@ -10,6 +10,66 @@
 //! compares the two on every line it takes ([`crate::io::AlignmentReader::for_each_sam`]).
 
 use std::collections::HashMap;
+use std::io::{self, BufRead};
+
+/// A repeated raw end marks a line for noodles on the caller, never on a worker.
+#[derive(Default)]
+pub(crate) struct Batch {
+    pub text: Vec<u8>,
+    pub raw: Vec<u8>,
+    pub ends: Vec<(usize, usize)>,
+    pub error: Option<io::Error>,
+}
+
+impl Batch {
+    pub fn fill(&mut self, body: &mut dyn BufRead) -> bool {
+        const TARGET: usize = 256 * 1024;
+        self.text.clear();
+        while self.text.len() < TARGET {
+            let buf = match body.fill_buf() {
+                Ok([]) => return false,
+                Ok(buf) => buf,
+                Err(err) => {
+                    self.error = Some(err);
+                    return false;
+                }
+            };
+            let limit = buf.len().min(TARGET - self.text.len());
+            if let Some(end) = memchr::memrchr(b'\n', &buf[..limit]) {
+                self.text.extend_from_slice(&buf[..=end]);
+                body.consume(end + 1);
+            } else {
+                let start = self.text.len();
+                if let Err(err) = body.read_until(b'\n', &mut self.text) {
+                    self.text.truncate(start);
+                    self.error = Some(err);
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    pub fn encode(&mut self, fast: &mut SamFast, scratch: &mut Vec<u8>) {
+        self.raw.clear();
+        self.ends.clear();
+        let mut start = 0;
+        for end in memchr::memchr_iter(b'\n', &self.text)
+            .map(|pos| pos + 1)
+            .chain(std::iter::once(self.text.len()))
+        {
+            if start == end {
+                break;
+            }
+            let line = &self.text[start..end];
+            if fast.encode_quiet(line.strip_suffix(b"\n").unwrap_or(line), scratch) {
+                self.raw.extend_from_slice(scratch);
+            }
+            self.ends.push((end, self.raw.len()));
+            start = end;
+        }
+    }
+}
 
 /// Tab-separated fields.
 struct Fields<'a> {
@@ -322,10 +382,24 @@ impl SamFast {
     /// Encode `line` (without its `\n`) into `out` as the raw BAM record (no `block_size`);
     /// `false` means "let noodles do it" (`out` is then unspecified).
     pub fn encode(&mut self, line: &[u8], out: &mut Vec<u8>) -> bool {
-        self.encode_opt(line, out).is_some()
+        match self.encode_opt(line, out) {
+            Some(warn) => {
+                if warn != 0 {
+                    crate::samline::warn_fixups(warn);
+                }
+                true
+            }
+            None => false,
+        }
     }
 
-    fn encode_opt(&mut self, line: &[u8], out: &mut Vec<u8>) -> Option<()> {
+    /// Like [`Self::encode`], but returns `false` when a fixup warning would be emitted so worker
+    /// threads never write warnings out of line order or with the wrong thread-local verbosity.
+    fn encode_quiet(&mut self, line: &[u8], out: &mut Vec<u8>) -> bool {
+        self.encode_opt(line, out) == Some(0)
+    }
+
+    fn encode_opt(&mut self, line: &[u8], out: &mut Vec<u8>) -> Option<u8> {
         let mut it = Fields {
             s: line,
             done: false,
@@ -558,10 +632,7 @@ impl SamFast {
         }
         let n = w.n;
         out.truncate(n);
-        if warn != 0 {
-            crate::samline::warn_fixups(warn);
-        }
-        Some(())
+        Some(warn)
     }
 }
 

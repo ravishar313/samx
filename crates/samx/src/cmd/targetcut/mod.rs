@@ -586,9 +586,10 @@ fn baq_producer(
 }
 
 fn realn_all(recs: &mut [Bam], refs: &[Arc<Vec<u8>>], baq: &mut Baq) {
-    for (b, r) in recs.iter_mut().zip(refs) {
-        if b.tid() >= 0 {
-            baq.realn(b, r, 1 << 1 | 1);
-        }
-    }
+    let mapped = recs
+        .iter_mut()
+        .zip(refs)
+        .filter(|(b, _)| b.tid() >= 0)
+        .map(|(b, r)| (b, r.as_slice()));
+    baq.realn_batch(mapped, 1 << 1 | 1);
 }
