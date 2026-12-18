@@ -5,7 +5,6 @@
 //! `bam_read1` does, so per-record cost is a copy instead of a full noodles record decode.
 //! Region queries use the BAI/CSI index like htslib's `sam_itr_querys`.
 
-use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek};
 
 use noodles::csi::BinningIndex;
@@ -360,6 +359,9 @@ fn find_aux<'a>(mut aux: &'a [u8], tag: &[u8; 2]) -> io::Result<Option<&'a [u8]>
 /// Open a BAM file's index the way htslib's `sam_index_load` finds it (`.csi` first, then
 /// `.bai`), or `explicit` (for `-X` / `##idx##`).
 pub fn load_index(path: &str, explicit: Option<&str>) -> io::Result<Box<dyn BinningIndex>> {
+    if crate::remote::is_url(path) || explicit.is_some_and(crate::remote::is_url) {
+        return crate::region::load_binning_index(path, explicit);
+    }
     let p = match explicit {
         Some(e) => std::path::PathBuf::from(e),
         None => crate::region::find_index(path, ".bai")
@@ -421,7 +423,7 @@ pub fn cigar_rlen(cigar: &[u8]) -> i64 {
 /// `end`; records not overlapping `[beg, end)` are skipped. With an input filter
 /// ([`Self::set_filter`]) each read goes through `sam_read1`'s filter loop first.
 pub struct RawBamQuery {
-    reader: RawBamReader<BufReader<File>>,
+    reader: RawBamReader<BufReader<crate::io::ByteStream>>,
     chunks: Vec<(u64, u64)>,
     next_chunk: usize,
     chunk_end: Option<u64>,
@@ -441,7 +443,7 @@ impl RawBamQuery {
         beg: i64,
         end: i64,
     ) -> io::Result<Self> {
-        let reader = RawBamReader::new(BufReader::new(crate::io::open_file(path)?), threads);
+        let reader = RawBamReader::new(BufReader::new(crate::io::open_stream(path)?), threads);
         Ok(Self {
             reader,
             chunks,

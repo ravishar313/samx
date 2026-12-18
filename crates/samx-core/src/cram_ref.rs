@@ -208,11 +208,16 @@ fn log_load_failure(file: &str, is_err: bool) {
     let probe = |p: &str| -> io::Result<()> {
         use std::io::Read;
         let mut b = [0u8; 1];
-        crate::io::open_file(p)?.read(&mut b).map(|_| ())
+        crate::io::open_stream(p)?.read(&mut b).map(|_| ())
     };
     let errno = |e: &io::Error| crate::hts_log::errno_of(e).unwrap_or(0);
     let open_fn = r_fn.strip_prefix("file://").unwrap_or(r_fn);
-    let opened = if crate::io::open_file(format!("{open_fn}.fai")).is_err() {
+    let default_fai = if crate::remote::is_url(open_fn) {
+        crate::remote::append_ext(open_fn, ".fai")
+    } else {
+        format!("{open_fn}.fai")
+    };
+    let opened = if crate::io::open_stream(&default_fai).is_err() {
         // `fai_build` of the FASTA (whose index samx keeps in memory).
         probe(open_fn).inspect_err(|e| {
             log(format!(
@@ -231,7 +236,7 @@ fn log_load_failure(file: &str, is_err: bool) {
         set_errno(errno(&e));
         return;
     }
-    if let Err(e) = crate::io::open_file(&fai_fn) {
+    if let Err(e) = crate::io::open_stream(&fai_fn) {
         log(format!("[E::refs_load_fai] Failed to open index file '{fai_fn}'").as_bytes());
         if is_err {
             log(format!("{fai_fn}: {}", strerror(&e)).as_bytes());
@@ -655,10 +660,23 @@ fn search_path(s: &str) -> Vec<String> {
         }
         if PATH_SEP == ':' && (i == 0 || b[i - 1] == b':') {
             let rest = &s[i..];
-            let url = ["http:", "https:", "ftp:", "|http:", "|https:", "|ftp:"]
-                .iter()
-                .chain(["URL=http:", "URL=https:", "URL=ftp:"].iter())
-                .any(|p| rest.starts_with(p));
+            let url = [
+                "http:", "https:", "ftp:", "s3:", "gs:", "htsget:", "|http:", "|https:", "|ftp:",
+                "|s3:", "|gs:", "|htsget:",
+            ]
+            .iter()
+            .chain(
+                [
+                    "URL=http:",
+                    "URL=https:",
+                    "URL=ftp:",
+                    "URL=s3:",
+                    "URL=gs:",
+                    "URL=htsget:",
+                ]
+                .iter(),
+            )
+            .any(|p| rest.starts_with(p));
             if url {
                 // The scheme, `//`, then host[:port] up to the path.
                 let end = rest.find("://").map_or(rest.len(), |k| k + 3);

@@ -6,7 +6,6 @@
 //! records go back to that thread for reuse. An input opened with an index serves region
 //! queries (`sam_itr_queryi`) one after another, as `bedcov` asks for one BED line at a time.
 
-use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
@@ -224,6 +223,9 @@ fn open_stream(path: &str) -> io::Result<Stream> {
     if path == "-" {
         return Ok(Box::new(io::stdin()));
     }
+    if crate::remote::is_url(path) {
+        return Ok(Box::new(crate::io::open_stream(path)?));
+    }
     let f = crate::io::open_file(path)?;
     if f.metadata().is_ok_and(|m| m.is_dir()) {
         return Err(crate::hts_log::os_error(21));
@@ -376,7 +378,7 @@ enum Src {
     Seq(SeqSrc),
     /// An indexed BAM.
     BamIdx {
-        reader: RawBamReader<BufReader<File>>,
+        reader: RawBamReader<BufReader<crate::io::ByteStream>>,
         index: Box<dyn BinningIndex>,
         /// Virtual offset of the first record.
         first: u64,
@@ -406,8 +408,8 @@ struct SamGzPos {
 }
 
 impl SamGzPos {
-    fn reader(&self) -> io::Result<BgzfReader<BufReader<File>>> {
-        Ok(BgzfReader::new(BufReader::new(crate::io::open_file(
+    fn reader(&self) -> io::Result<BgzfReader<BufReader<crate::io::ByteStream>>> {
+        Ok(BgzfReader::new(BufReader::new(crate::io::open_stream(
             &self.path,
         )?)))
     }
@@ -661,10 +663,16 @@ fn open_idx(
     }
     if fmt == Format::Bam {
         let idx = rawbam::load_index(&path, index.as_deref()).map_err(|_| no_index())?;
-        let mut file = crate::io::open_file(&path).map_err(|e| OpenError::Open(errno_text(&e)))?;
+        let mut stream =
+            crate::io::open_stream(&path).map_err(|e| OpenError::Open(errno_text(&e)))?;
         // `bam_hdr_read`'s `bgzf_check_EOF`.
-        crate::hts_log::set_opened_eof(crate::hts_log::check_eof(&mut file));
-        let mut reader = RawBamReader::new(BufReader::new(file), opts.threads);
+        let eof = match &mut stream {
+            crate::io::ByteStream::Local(f) => crate::hts_log::check_eof(f),
+            #[cfg(feature = "remote")]
+            crate::io::ByteStream::Remote(_) => None,
+        };
+        crate::hts_log::set_opened_eof(eof);
+        let mut reader = RawBamReader::new(BufReader::new(stream), opts.threads);
         let (text, refs) = reader.read_header().map_err(|_| OpenError::Header)?;
         let header = header_from_raw(text, &refs).map_err(|_| OpenError::Header)?;
         let has = index_refs(idx.as_ref(), refs.len());
@@ -853,7 +861,7 @@ fn raw_endpos(rec: &[u8]) -> i64 {
 /// follows htslib's file position: past the last record read (unchanged when nothing is read).
 #[allow(clippy::too_many_arguments)]
 fn stream_bam_query(
-    reader: &mut RawBamReader<BufReader<File>>,
+    reader: &mut RawBamReader<BufReader<crate::io::ByteStream>>,
     index: &dyn BinningIndex,
     cache: &mut RecCache,
     pos: &mut u64,
@@ -989,7 +997,7 @@ fn stream_bam_query(
 /// from htslib's file position (bedcov does that where `sam_itr_queryi` gives no iterator).
 /// `pos` ends at the end of the file.
 fn stream_bam_from(
-    reader: &mut RawBamReader<BufReader<File>>,
+    reader: &mut RawBamReader<BufReader<crate::io::ByteStream>>,
     from: u64,
     n_targets: i32,
     pos: &mut u64,

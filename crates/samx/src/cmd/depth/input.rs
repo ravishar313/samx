@@ -270,7 +270,7 @@ type RawOpen = (RawBamReader<RawStream>, Vec<u8>, Vec<RefSeq>);
 
 /// Open a BAM file and read its header (`threads` inflate threads).
 fn open_raw(path: &str, threads: usize) -> io::Result<RawOpen> {
-    let file = samx_core::io::open_file(path)?;
+    let file = samx_core::io::open_stream(path)?;
     let input: RawStream = Box::new(BufReader::with_capacity(1 << 16, file));
     let mut r = RawBamReader::new(input, threads);
     let (text, refs) = r.read_header()?;
