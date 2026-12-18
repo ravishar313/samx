@@ -1,12 +1,24 @@
-//! Synchronous HTTP/HTTPS streaming and buffered `Range` reader for `samx-core`.
+//! Synchronous remote streaming and buffered `Range` reader for `samx-core`.
 //!
-//! Used for `http://` and `https://` alignment inputs, sidecar indexes (`.bai`/`.csi`/`.crai`),
-//! indexed FASTA references, and CRAM `REF_PATH` downloads. Designed without an async runtime so
-//! it compiles cleanly for static `musl`, Windows MSVC, macOS, and Python wheels.
+//! Supports `http://`, `https://`, `s3://`, `gs://`, and `htsget://` alignment inputs, sidecar
+//! indexes (`.bai`/`.csi`/`.crai`), indexed FASTA references, and CRAM `REF_PATH` downloads.
+//! Designed without an async runtime so it compiles cleanly for static `musl`, Windows MSVC,
+//! macOS, and Python wheels.
+
+#[cfg(feature = "remote")]
+mod gcs;
+#[cfg(feature = "remote")]
+mod htsget;
+#[cfg(any(feature = "remote", test))]
+mod json;
+#[cfg(feature = "remote")]
+mod s3;
 
 use std::io;
 #[cfg(feature = "remote")]
 use std::io::{Read, Seek, SeekFrom};
+#[cfg(feature = "remote")]
+use std::path::PathBuf;
 #[cfg(feature = "remote")]
 use std::sync::{Mutex, OnceLock};
 #[cfg(feature = "remote")]
@@ -23,10 +35,14 @@ const MAX_RETRIES: usize = 4;
 
 /// Whether `path` uses a remote URL scheme supported by this module.
 ///
-/// Only matches `http://` and `https://` so Windows drive letters (`C:\…`) and `file://` paths
-/// are never treated as remote URLs.
+/// Only matches `http://`, `https://`, `s3://`, `gs://`, and `htsget://` so Windows drive letters
+/// (`C:\…`) and `file://` paths are never treated as remote URLs.
 pub fn is_url(path: &str) -> bool {
-    path.starts_with("http://") || path.starts_with("https://")
+    path.starts_with("http://")
+        || path.starts_with("https://")
+        || path.starts_with("s3://")
+        || path.starts_with("gs://")
+        || path.starts_with("htsget://")
 }
 
 /// Append `ext` (e.g. `".bai"`) to `url`, preserving any `?query` suffix.
@@ -63,7 +79,44 @@ fn parse_content_range_total(value: &str) -> Option<u64> {
 }
 
 #[cfg(feature = "remote")]
-fn agent() -> &'static ureq::Agent {
+pub(super) fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+#[cfg(feature = "remote")]
+pub(super) fn env_truthy(name: &str) -> bool {
+    env_nonempty(name)
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+#[cfg(feature = "remote")]
+pub(super) fn home_dir() -> Option<PathBuf> {
+    env_nonempty("HOME")
+        .or_else(|| env_nonempty("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+#[cfg(feature = "remote")]
+pub(super) fn percent_encode(s: &str, encode_slash: bool) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        let unreserved = b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'~')
+            || (!encode_slash && b == b'/');
+        if unreserved {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+#[cfg(feature = "remote")]
+pub(super) fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
         // `ring` avoids cmake/nasm on static musl and Windows MSVC; rustls 0.23.49+ marks it
@@ -87,13 +140,29 @@ fn agent() -> &'static ureq::Agent {
     })
 }
 
+/// Short-timeout agent for link-local cloud metadata endpoints (IMDSv2, ECS, GCE).
+#[cfg(feature = "remote")]
+pub(super) fn metadata_agent() -> &'static ureq::Agent {
+    static META: OnceLock<ureq::Agent> = OnceLock::new();
+    META.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(1)))
+            .timeout_recv_response(Some(Duration::from_secs(2)))
+            .timeout_recv_body(Some(Duration::from_secs(2)))
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build()
+            .into()
+    })
+}
+
 #[cfg(feature = "remote")]
 fn is_retryable_status(code: u16) -> bool {
     matches!(code, 429 | 500 | 502 | 503 | 504)
 }
 
 #[cfg(feature = "remote")]
-fn status_error(url: &str, code: u16) -> io::Error {
+pub(super) fn status_error(url: &str, code: u16) -> io::Error {
     let kind = match code {
         404 | 410 => io::ErrorKind::NotFound,
         401 | 403 => io::ErrorKind::PermissionDenied,
@@ -104,11 +173,70 @@ fn status_error(url: &str, code: u16) -> io::Error {
 }
 
 #[cfg(feature = "remote")]
-fn get_with_retry(url: &str, range: Option<&str>) -> io::Result<ureq::http::Response<ureq::Body>> {
+fn resolve_get(url: &str) -> io::Result<(String, Vec<(String, String)>)> {
+    if url.starts_with("s3://") {
+        s3::resolve_get(url)
+    } else if url.starts_with("gs://") {
+        gcs::resolve_get(url)
+    } else {
+        Ok((url.to_string(), Vec::new()))
+    }
+}
+
+#[cfg(feature = "remote")]
+pub(super) fn get_with_retry(
+    url: &str,
+    range: Option<&str>,
+    extra_headers: &[(String, String)],
+) -> io::Result<ureq::http::Response<ureq::Body>> {
     for attempt in 0..=MAX_RETRIES {
         let mut req = agent().get(url);
         if let Some(r) = range {
             req = req.header("Range", r);
+        }
+        for (k, v) in extra_headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        match req.call() {
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                if is_retryable_status(code) && attempt < MAX_RETRIES {
+                    std::thread::sleep(Duration::from_millis(100u64 << attempt));
+                    continue;
+                }
+                return Ok(resp);
+            }
+            Err(e) => {
+                let retryable = matches!(
+                    e,
+                    ureq::Error::Timeout(_) | ureq::Error::Io(_) | ureq::Error::ConnectionFailed
+                );
+                if retryable && attempt < MAX_RETRIES {
+                    std::thread::sleep(Duration::from_millis(100u64 << attempt));
+                    continue;
+                }
+                return Err(io::Error::other(format!(
+                    "HTTP request failed for {url}: {e}"
+                )));
+            }
+        }
+    }
+    unreachable!("retry loop always returns")
+}
+
+#[cfg(feature = "remote")]
+fn fetch_url_with_retry(
+    url: &str,
+    range: Option<&str>,
+) -> io::Result<ureq::http::Response<ureq::Body>> {
+    for attempt in 0..=MAX_RETRIES {
+        let (target, headers) = resolve_get(url)?;
+        let mut req = agent().get(&target);
+        if let Some(r) = range {
+            req = req.header("Range", r);
+        }
+        for (k, v) in &headers {
+            req = req.header(k.as_str(), v.as_str());
         }
         match req.call() {
             Ok(resp) => {
@@ -140,7 +268,20 @@ fn get_with_retry(url: &str, range: Option<&str>) -> io::Result<ureq::http::Resp
 /// Download an entire remote URL into memory, failing if it exceeds `max_bytes`.
 #[cfg(feature = "remote")]
 pub fn read_bytes(url: &str, max_bytes: u64) -> io::Result<Vec<u8>> {
-    let resp = get_with_retry(url, None)?;
+    if url.starts_with("htsget://") {
+        let mut out = Vec::new();
+        htsget::open_stream(url)?
+            .take(max_bytes.saturating_add(1))
+            .read_to_end(&mut out)?;
+        if out.len() as u64 > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("remote resource exceeds maximum size ({max_bytes} bytes): {url}"),
+            ));
+        }
+        return Ok(out);
+    }
+    let resp = fetch_url_with_retry(url, None)?;
     let code = resp.status().as_u16();
     if code != 200 {
         return Err(status_error(url, code));
@@ -202,6 +343,19 @@ impl RemoteReader {
                 format!("unsupported remote URL: {url}"),
             ));
         }
+        if url.starts_with("htsget://") {
+            let stream = htsget::open_stream(&url)?;
+            return Ok(Self {
+                url,
+                pos: 0,
+                len: None,
+                probed: true,
+                buf: Vec::new(),
+                buf_start: 0,
+                seq_window: MIN_WINDOW,
+                stream: Some(Mutex::new(Box::new(stream))),
+            });
+        }
         let mut r = Self {
             url,
             pos: 0,
@@ -238,7 +392,7 @@ impl RemoteReader {
         if let Some(len) = self.len {
             return Ok(len);
         }
-        let resp = get_with_retry(&self.url, Some("bytes=0-0"))?;
+        let resp = fetch_url_with_retry(&self.url, Some("bytes=0-0"))?;
         let code = resp.status().as_u16();
         let total = resp
             .headers()
@@ -296,7 +450,7 @@ impl RemoteReader {
         }
         let end = offset.saturating_add(self.seq_window as u64 - 1);
         let range = format!("bytes={offset}-{end}");
-        let resp = get_with_retry(&self.url, Some(&range))?;
+        let resp = fetch_url_with_retry(&self.url, Some(&range))?;
         let code = resp.status().as_u16();
         let total = resp
             .headers()

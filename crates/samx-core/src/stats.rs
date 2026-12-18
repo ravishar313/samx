@@ -29,6 +29,9 @@ use crate::samline::{Need, Rec as SamRec, SamParser, text_flag};
 fn mt_read_ahead_failure(path: &str, blocks: usize) -> Option<i32> {
     const BGZF_ERR_HEADER: i32 = 2;
     const BGZF_ERR_IO: i32 = 4;
+    if crate::remote::is_url(path) {
+        return None;
+    }
     let mut f = crate::io::open_file(path).ok()?;
     let mut hdr = [0u8; bgzf::BLOCK_HEADER_LENGTH];
     for _ in 0..blocks {

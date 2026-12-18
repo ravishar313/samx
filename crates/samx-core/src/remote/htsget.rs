@@ -1,0 +1,202 @@
+//! GA4GH htsget (`htsget://host/path?query`) streaming reader.
+//!
+//! Fetches the JSON ticket over HTTPS (or HTTP when `HTSGET_INSECURE` is truthy), optionally
+//! sending `Authorization: Bearer $HTSGET_AUTH_TOKEN`, then streams the returned `htsget.urls`
+//! blocks in order (supporting `http://`, `https://`, and `data:` URIs).
+
+use std::collections::VecDeque;
+use std::io::{self, Cursor, Read};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+
+use super::json::Json;
+use super::{env_nonempty, env_truthy, get_with_retry, status_error};
+
+const MAX_TICKET_BYTES: u64 = 16 << 20;
+
+struct TicketBlock {
+    url: String,
+    headers: Vec<(String, String)>,
+}
+
+pub(super) struct HtsgetStream {
+    remaining: VecDeque<TicketBlock>,
+    current: Option<Box<dyn Read + Send + 'static>>,
+}
+
+fn ticket_url(url: &str) -> io::Result<String> {
+    let rest = url.strip_prefix("htsget://").ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("not an htsget URL: {url}"),
+        )
+    })?;
+    if rest.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty htsget URL",
+        ));
+    }
+    let scheme = if env_truthy("HTSGET_INSECURE") {
+        "http"
+    } else {
+        "https"
+    };
+    Ok(format!("{scheme}://{rest}"))
+}
+
+fn decode_data_uri(uri: &str) -> io::Result<Vec<u8>> {
+    let rest = uri
+        .strip_prefix("data:")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid data: URI"))?;
+    let (meta, body) = rest.split_once(',').ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "data: URI missing ',' separator",
+        )
+    })?;
+    if meta.ends_with(";base64") {
+        let clean: Vec<u8> = body.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        STANDARD
+            .decode(&clean)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid base64 in data: URI"))
+    } else {
+        Ok(percent_decode(body))
+    }
+}
+
+fn percent_decode(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Ok(hex) = std::str::from_utf8(&b[i + 1..i + 3])
+            && let Ok(v) = u8::from_str_radix(hex, 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    out
+}
+
+fn parse_ticket(text: &str) -> io::Result<VecDeque<TicketBlock>> {
+    let root = super::json::parse(text)?;
+    let urls = root
+        .get("htsget")
+        .and_then(|h| h.get("urls"))
+        .and_then(Json::as_arr)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "htsget ticket missing `htsget.urls` array",
+            )
+        })?;
+    let mut blocks = VecDeque::with_capacity(urls.len());
+    for entry in urls {
+        let url = entry
+            .get("url")
+            .and_then(Json::as_str)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "htsget entry missing `url`")
+            })?
+            .to_string();
+        if !url.starts_with("http://") && !url.starts_with("https://") && !url.starts_with("data:")
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported URL scheme in htsget ticket: {url}"),
+            ));
+        }
+        let mut headers = Vec::new();
+        if let Some(hobj) = entry.get("headers").and_then(Json::as_obj) {
+            for (k, v) in hobj {
+                if let Some(vs) = v.as_str() {
+                    headers.push((k.clone(), vs.to_string()));
+                }
+            }
+        }
+        blocks.push_back(TicketBlock { url, headers });
+    }
+    Ok(blocks)
+}
+
+pub(super) fn open_stream(url: &str) -> io::Result<HtsgetStream> {
+    let t_url = ticket_url(url)?;
+    let mut headers = vec![(
+        "Accept".to_string(),
+        "application/vnd.ga4gh.htsget.v1.2.0+json, application/json".to_string(),
+    )];
+    if let Some(tok) = env_nonempty("HTSGET_AUTH_TOKEN") {
+        headers.push(("Authorization".to_string(), format!("Bearer {tok}")));
+    }
+    let resp = get_with_retry(&t_url, None, &headers)?;
+    let code = resp.status().as_u16();
+    if code != 200 {
+        return Err(status_error(url, code));
+    }
+    let mut raw = Vec::new();
+    resp.into_body()
+        .into_reader()
+        .take(MAX_TICKET_BYTES + 1)
+        .read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_TICKET_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "htsget ticket exceeds maximum size",
+        ));
+    }
+    let text = String::from_utf8(raw)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 htsget ticket"))?;
+    let remaining = parse_ticket(&text)?;
+    Ok(HtsgetStream {
+        remaining,
+        current: None,
+    })
+}
+
+impl HtsgetStream {
+    fn open_next(&mut self) -> io::Result<bool> {
+        let Some(block) = self.remaining.pop_front() else {
+            return Ok(false);
+        };
+        if block.url.starts_with("data:") {
+            let bytes = decode_data_uri(&block.url)?;
+            self.current = Some(Box::new(Cursor::new(bytes)));
+            return Ok(true);
+        }
+        let resp = get_with_retry(&block.url, None, &block.headers)?;
+        let code = resp.status().as_u16();
+        if code != 200 && code != 206 {
+            return Err(status_error(&block.url, code));
+        }
+        self.current = Some(Box::new(resp.into_body().into_reader()));
+        Ok(true)
+    }
+}
+
+impl Read for HtsgetStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if let Some(cur) = self.current.as_mut() {
+                let n = cur.read(buf)?;
+                if n > 0 {
+                    return Ok(n);
+                }
+                self.current = None;
+            }
+            if !self.open_next()? {
+                return Ok(0);
+            }
+        }
+    }
+}

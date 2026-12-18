@@ -57,6 +57,10 @@ fn open_stream(path: &str) -> io::Result<(Box<dyn Read + Send>, Option<bool>)> {
         let eof = crate::hts_log::check_eof_path(path);
         return Ok((Box::new(io::stdin()), eof));
     }
+    if crate::remote::is_url(path) {
+        let s = crate::io::open_stream(path)?;
+        return Ok((Box::new(s), None));
+    }
     let mut f = crate::io::open_file(path).map_err(crate::hts_log::from_os)?;
     if f.metadata().is_ok_and(|m| m.is_dir()) {
         return Err(crate::hts_log::from_os(crate::hts_log::os_error(21)));

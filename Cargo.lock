@@ -796,12 +796,14 @@ dependencies = [
 name = "samx-core"
 version = "0.2.0"
 dependencies = [
+ "base64",
  "crc32fast",
  "flate2",
  "libdeflate-sys",
  "memchr",
  "noodles",
  "regex",
+ "ring",
  "rustls",
  "ureq",
 ]

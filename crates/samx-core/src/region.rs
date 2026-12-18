@@ -341,6 +341,9 @@ fn load_index_bytes(
         return crate::io::read_bytes(explicit, max_bytes);
     }
     if crate::remote::is_url(path) {
+        if path.starts_with("htsget://") {
+            return Err(no_random_access());
+        }
         for ext in [".csi", second] {
             let direct = crate::remote::append_ext(path, ext);
             if let Ok(raw) = crate::io::read_bytes(&direct, max_bytes) {
@@ -1661,6 +1664,19 @@ fn bam_chunks(index: &BamIndex, spans: &[Span]) -> io::Result<Vec<(u64, u64, usi
 /// so it starts with the gzip magic; BAI starts with `BAI\1`), not by file name.
 pub(crate) fn read_binning_index(path: &std::path::Path) -> io::Result<Box<dyn BinningIndex>> {
     Ok(match read_bam_index(path)? {
+        BamIndex::Bai(i, _) => Box::new(i),
+        BamIndex::Csi(i) => Box::new(i),
+    })
+}
+
+/// Find and load a BAI or CSI index for `path` (local or remote), or an `explicit` override.
+pub(crate) fn load_binning_index(
+    path: &str,
+    explicit: Option<&str>,
+) -> io::Result<Box<dyn BinningIndex>> {
+    const MAX_INDEX_BYTES: u64 = 256 << 20;
+    let raw = load_index_bytes(path, explicit, ".bai", MAX_INDEX_BYTES)?;
+    Ok(match parse_bam_index(&raw, MAX_INDEX_BYTES)? {
         BamIndex::Bai(i, _) => Box::new(i),
         BamIndex::Csi(i) => Box::new(i),
     })

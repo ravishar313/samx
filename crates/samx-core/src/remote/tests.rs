@@ -4,6 +4,9 @@ use super::*;
 fn url_helpers() {
     assert!(is_url("http://example.com/a.bam"));
     assert!(is_url("https://example.com/a.bam?sig=1"));
+    assert!(is_url("s3://bucket/dir/a.bam"));
+    assert!(is_url("gs://bucket/dir/a.bam"));
+    assert!(is_url("htsget://example.com/reads/a?format=BAM"));
     assert!(!is_url("file:///tmp/a.bam"));
     assert!(!is_url("C:\\data\\a.bam"));
     assert!(!is_url("/data/a.bam"));
@@ -27,6 +30,80 @@ fn url_helpers() {
     assert_eq!(parse_content_range_total("bytes 0-99/1234"), Some(1234));
     assert_eq!(parse_content_range_total("bytes */0"), Some(0));
     assert_eq!(parse_content_range_total("bytes 0-9/*"), None);
+}
+
+#[test]
+fn json_parser_handles_valid_and_rejects_invalid() {
+    use json::Json;
+    let v = json::parse(
+        r#" { "s": "hi\n\"\\\/\u0041\uD83D\uDE00", "n": 42, "f": -3.5e2, "b": true, "z": null, "a": [1, {"k": "v"}] } "#,
+    )
+    .unwrap();
+    assert_eq!(v.get("s").and_then(Json::as_str), Some("hi\n\"\\/A😀"));
+    assert_eq!(v.get("n").and_then(Json::as_u64), Some(42));
+    assert_eq!(v.get("b"), Some(&Json::Bool(true)));
+    assert_eq!(v.get("z"), Some(&Json::Null));
+    let arr = v.get("a").and_then(Json::as_arr).unwrap();
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[1].get("k").and_then(Json::as_str), Some("v"));
+
+    for bad in [
+        "",
+        "{",
+        "[1,]",
+        "\"unterm",
+        "{\"a\":1} trailing",
+        "\"\\uD800\"",
+    ] {
+        assert!(json::parse(bad).is_err(), "expected error for {bad:?}");
+    }
+}
+
+#[cfg(feature = "remote")]
+#[test]
+fn s3_sigv4_and_url_helpers() {
+    assert_eq!(
+        s3::parse_s3_url("s3://my-bucket/dir/a.bam?versionId=1").unwrap(),
+        ("my-bucket", "dir/a.bam", Some("versionId=1"))
+    );
+    assert!(s3::parse_s3_url("s3://only-bucket").is_err());
+    assert!(s3::parse_s3_url("s3://only-bucket/").is_err());
+    assert_eq!(
+        s3::format_amz_date(1_369_353_600),
+        ("20130524".to_string(), "20130524T000000Z".to_string())
+    );
+    assert_eq!(
+        s3::format_amz_date(0),
+        ("19700101".to_string(), "19700101T000000Z".to_string())
+    );
+
+    // Matches AWS SigV4 GET without Range (verified independently via HMAC-SHA256).
+    let creds = s3::Credentials {
+        access_key: "AKIAIOSFODNN7EXAMPLE".to_string(),
+        secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+        session_token: Some("tok".to_string()),
+    };
+    let hdrs = s3::sign_get_headers(
+        "https://examplebucket.s3.us-east-1.amazonaws.com/test.txt",
+        "/test.txt",
+        Some("b=2&a=1"),
+        "us-east-1",
+        &creds,
+        Some("requester"),
+        1_369_353_600,
+    );
+    let auth = &hdrs.iter().find(|(k, _)| k == "Authorization").unwrap().1;
+    assert_eq!(
+        auth,
+        "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-request-payer;x-amz-security-token, Signature=cd467f183077b251f6b53e32f6a649726f8eaa092c289f713afbe09d1492bf8b"
+    );
+
+    assert_eq!(
+        gcs::parse_gs_url("gs://bkt/a/b.bam").unwrap(),
+        ("bkt", "a/b.bam")
+    );
+    assert!(gcs::parse_gs_url("gs://bkt").is_err());
+    assert!(gcs::parse_gs_url("gs://bkt/").is_err());
 }
 
 #[cfg(feature = "remote")]

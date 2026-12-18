@@ -12,7 +12,7 @@ rust-version.workspace = true
 
 [features]
 default = ["remote"]
-remote = ["dep:ureq", "dep:rustls"]
+remote = ["dep:ureq", "dep:rustls", "dep:ring", "dep:base64"]
 
 [dependencies]
 memchr = "2.8"
@@ -27,3 +27,5 @@ crc32fast = "1.5"
 # Remote HTTP/HTTPS I/O (synchronous, no async runtime, `ring` TLS so musl and MSVC need no cmake/nasm).
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+ring = { version = "0.17", default-features = false, features = ["std"], optional = true }
+base64 = { version = "0.23", default-features = false, features = ["std"], optional = true }
