@@ -4,7 +4,7 @@
 
 All 40 `samtools` subcommands and flags work the same way: swap `samtools` for `samx` (or symlink/rename `samx` as `samtools` / `samtools.exe`) and existing bioinformatics scripts, pipelines, and downstream tools keep working with identical outputs — faster by default and without shared-library headaches.
 
-`v0.2.0` — compatible with `samtools 1.25` · MIT / Apache-2.0.
+`v0.3.0` — compatible with `samtools 1.25` · MIT / Apache-2.0.
 
 ---
 
@@ -15,7 +15,7 @@ All 40 `samtools` subcommands and flags work the same way: swap `samtools` for `
 1. **Faster out of the box — without changing outputs.**
    `samtools` runs single-threaded unless you remember `-@ N` on every command. `samx` automatically uses `min(4, cores)` threads when `-@` is omitted while keeping text and decompressed BGZF outputs **byte-for-byte identical** to single-threaded `samtools` (and raw compressed BGZF identical on large BAMs at levels 0, 1, and 6). Even at the exact same thread count, `samx 0.1.0` matched or beat `samtools 1.25` on **all 305 benchmarks** (median `0.78×` wall time, worst `0.994×`).
 2. **First-class native Windows, macOS, and static Linux HPC binaries.**
-   `samtools`, `htslib`, and most of Bioconda do not build natively for Windows, forcing Windows users into WSL, Cygwin, or Docker. `samx` ships a single self-contained native `samx.exe` (zero DLLs, `6.6 MiB`), native Apple Silicon (`5.5 MiB`) & Intel macOS builds, and a **7.4 MiB static Linux `musl` binary** (`ldd`: statically linked) that runs on any HPC cluster node regardless of glibc or `libhts` versions.
+   `samtools`, `htslib`, and most of Bioconda do not build natively for Windows, forcing Windows users into WSL, Cygwin, or Docker. `samx` ships a single self-contained native `samx.exe` (zero DLLs), native Apple Silicon & Intel macOS builds, and a **static Linux `musl` binary** (`ldd`: statically linked) that runs on any HPC cluster node regardless of glibc or `libhts` versions — including built-in TLS for `https://`, `s3://`, `gs://`, and `htsget://`.
 3. **True drop-in `samtools 1.25` compatibility.**
    `samx` implements all **40/40 subcommands** and **907/907 in-scope flags**, passes **8,768/8,768** automated parity cases against `samtools 1.25` on Linux and Windows 11 (8,767 on macOS), and supports `argv[0]` dispatch so `ln -s samx samtools` (or renaming `samx.exe` → `samtools.exe`) plugs straight into Snakemake, Nextflow / `nf-core`, and MultiQC.
 4. **Memory-safe Rust core, heavily fuzzed.**
@@ -42,16 +42,16 @@ pip install samx          # or: uv tool install samx
 Archives plus shell / PowerShell installers for all 6 targets are published on [GitHub Releases](https://github.com/ravishar313/samx/releases):
 ```sh
 # macOS / Linux
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/ravishar313/samx/releases/download/v0.2.0/samx-installer.sh | sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/ravishar313/samx/releases/download/v0.3.0/samx-installer.sh | sh
 ```
 ```powershell
 # Windows PowerShell
-powershell -ExecutionPolicy Bypass -c "irm https://github.com/ravishar313/samx/releases/download/v0.2.0/samx-installer.ps1 | iex"
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/ravishar313/samx/releases/download/v0.3.0/samx-installer.ps1 | iex"
 ```
 Direct archives are available for:
 - `x86_64-pc-windows-msvc` (native Windows `samx.exe`, zero runtime DLLs)
 - `aarch64-apple-darwin` & `x86_64-apple-darwin` (Apple Silicon & Intel macOS)
-- `x86_64-unknown-linux-musl` (7.4 MiB static Linux binary for HPC / RHEL 8 / Rocky 8 / Ubuntu 20.04+)
+- `x86_64-unknown-linux-musl` (static Linux binary for HPC / RHEL 8 / Rocky 8 / Ubuntu 20.04+)
 - `x86_64-unknown-linux-gnu` & `aarch64-unknown-linux-gnu`
 
 **From source** (requires Rust `>= 1.91.0` and a C compiler for `libdeflate`; MSVC build tools on Windows):
@@ -166,7 +166,7 @@ The **14 deliberate differences** (`samx`'s own `@PG` line, clean errors where `
 
 ## Current Limitations
 
-- **Local files and stdin/stdout only:** remote URLs (`s3://`, `gs://`, `http(s)://`, `ftp://`, `htsget://`) and remote `REF_PATH` reference downloads are not supported yet. For CRAM inputs without an embedded reference, pass `-T ref.fa` or configure local `REF_CACHE` / `REF_PATH` directories (or a local `@SQ UR:` path).
+- **Remote I/O scope:** `http(s)://`, `s3://`, `gs://`, `htsget://`, indexed remote BAM/SAM.gz/CRAM/FASTA slicing, and remote CRAM `REF_PATH` downloads (MD5-verified into `REF_CACHE`) are supported. `ftp://` URLs and remote `@SQ UR:` downloads are not supported yet.
 - **`sort`:** minimiser clustering (`sort -M` / `-I` / `-K` / `-w` / `-H`) and references longer than `2^31 - 1` bp in `samx sort` are not yet supported.
 - **Deliberate differences:** see [KNOWN_DIFFERENCES.md](KNOWN_DIFFERENCES.md) for all 14 approved differences from `samtools 1.25`.
 
