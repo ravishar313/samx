@@ -29,6 +29,9 @@ pub fn fai_path(fa: &str) -> Option<String> {
         return Some(fai.to_string());
     }
     if fa.contains("://") && !fa.starts_with("file://") {
+        if crate::remote::is_url(fa) {
+            return Some(crate::remote::append_ext(fa, ".fai"));
+        }
         return None;
     }
     // `hts_idx_check_local`
@@ -216,18 +219,29 @@ impl Faidx {
         } else {
             "FASTQ"
         };
-        let fai_default = format!("{fn_}.fai");
+        const MAX_INDEX_BYTES: u64 = 256 << 20;
+        let is_remote = crate::remote::is_url(fn_);
+        let fai_default = if is_remote {
+            crate::remote::append_ext(fn_, ".fai")
+        } else {
+            format!("{fn_}.fai")
+        };
         let fnfai = fnfai.unwrap_or(&fai_default);
-        let gzi_default = format!("{fn_}.gzi");
+        let gzi_default = if is_remote {
+            crate::remote::append_ext(fn_, ".gzi")
+        } else {
+            format!("{fn_}.gzi")
+        };
         let fngzi = fngzi.unwrap_or(&gzi_default);
 
         let mut fai_data: Option<Vec<u8>> = None;
         let mut enoent = true;
-        match crate::io::read_file(fnfai) {
+        match crate::io::read_bytes(fnfai, MAX_INDEX_BYTES) {
             Ok(d) => fai_data = Some(d),
-            Err(e) => enoent = open_errno_enoent(&e),
+            Err(e) => enoent = !is_remote && open_errno_enoent(&e),
         }
         let mut gzi_needed = false;
+        let mut gzi_bytes_cache: Option<Vec<u8>> = None;
         if fai_data.is_some() {
             let r = match ByteReader::open(fn_) {
                 Ok(r) => r,
@@ -236,19 +250,25 @@ impl Faidx {
                     return Err(());
                 }
             };
-            if r.kind() == FileKind::Bgzf
-                && let Err(e) = crate::io::open_file(fngzi)
-            {
-                if !open_errno_enoent(&e) {
-                    log_error(
-                        F,
-                        format!("Failed to open {file_type} index {fngzi}: {}", strerror(&e)),
-                    );
-                    return Err(());
+            if r.kind() == FileKind::Bgzf {
+                match crate::io::read_bytes(fngzi, MAX_INDEX_BYTES) {
+                    Ok(d) => gzi_bytes_cache = Some(d),
+                    Err(e) => {
+                        if is_remote || !open_errno_enoent(&e) {
+                            log_error(
+                                F,
+                                format!(
+                                    "Failed to open {file_type} index {fngzi}: {}",
+                                    strerror(&e)
+                                ),
+                            );
+                            return Err(());
+                        }
+                        gzi_needed = true;
+                        fai_data = None;
+                        enoent = true;
+                    }
                 }
-                gzi_needed = true;
-                fai_data = None;
-                enoent = true;
             }
         }
         if fai_data.is_none() || gzi_needed {
@@ -285,7 +305,11 @@ impl Faidx {
             }
         };
         if reader.kind() != FileKind::Plain {
-            let loaded = crate::io::read_file(fngzi)
+            let raw_gzi = match gzi_bytes_cache {
+                Some(d) => Ok(d),
+                None => crate::io::read_bytes(fngzi, MAX_INDEX_BYTES),
+            };
+            let loaded = raw_gzi
                 .map_err(|e| {
                     log_error(
                         "bgzf_index_load",

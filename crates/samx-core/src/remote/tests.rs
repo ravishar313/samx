@@ -1,0 +1,289 @@
+use super::*;
+
+#[test]
+fn url_helpers() {
+    assert!(is_url("http://example.com/a.bam"));
+    assert!(is_url("https://example.com/a.bam?sig=1"));
+    assert!(!is_url("file:///tmp/a.bam"));
+    assert!(!is_url("C:\\data\\a.bam"));
+    assert!(!is_url("/data/a.bam"));
+    assert!(!is_url("-"));
+
+    assert_eq!(append_ext("https://h/a.bam", ".bai"), "https://h/a.bam.bai");
+    assert_eq!(
+        append_ext("https://h/a.bam?x=1", ".bai"),
+        "https://h/a.bam.bai?x=1"
+    );
+    assert_eq!(
+        replace_ext("https://h/dir/a.bam", ".bai").as_deref(),
+        Some("https://h/dir/a.bai")
+    );
+    assert_eq!(
+        replace_ext("https://h/dir/a.bam?x=1", ".csi").as_deref(),
+        Some("https://h/dir/a.csi?x=1")
+    );
+    assert_eq!(replace_ext("https://h/noext", ".bai"), None);
+
+    assert_eq!(parse_content_range_total("bytes 0-99/1234"), Some(1234));
+    assert_eq!(parse_content_range_total("bytes */0"), Some(0));
+    assert_eq!(parse_content_range_total("bytes 0-9/*"), None);
+}
+
+#[cfg(feature = "remote")]
+mod http_tests {
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::thread;
+
+    use super::super::*;
+
+    struct Server {
+        base: String,
+        bytes_sent: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    #[derive(Clone)]
+    enum Route {
+        Data(Vec<u8>),
+        NoRange(Vec<u8>),
+        Redirect(String),
+        Flaky {
+            data: Vec<u8>,
+            attempts: Arc<AtomicUsize>,
+            fail_first: usize,
+        },
+    }
+
+    impl Server {
+        fn start(routes: HashMap<String, Route>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let addr = listener.local_addr().unwrap();
+            let bytes_sent = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let bs = Arc::clone(&bytes_sent);
+            let st = Arc::clone(&stop);
+            let routes = Arc::new(routes);
+            let handle = thread::spawn(move || {
+                while !st.load(Ordering::Relaxed) {
+                    let Ok((mut conn, _)) = listener.accept() else {
+                        break;
+                    };
+                    if st.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let routes = Arc::clone(&routes);
+                    let bs = Arc::clone(&bs);
+                    thread::spawn(move || handle_conn(&mut conn, &routes, &bs));
+                }
+            });
+            Self {
+                base: format!("http://{addr}"),
+                bytes_sent,
+                stop,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            let addr = self.base.trim_start_matches("http://");
+            let _ = std::net::TcpStream::connect(addr);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn handle_conn(
+        conn: &mut std::net::TcpStream,
+        routes: &HashMap<String, Route>,
+        bytes_sent: &AtomicUsize,
+    ) {
+        let mut reader = BufReader::new(conn.try_clone().unwrap());
+        let mut req_line = String::new();
+        if reader.read_line(&mut req_line).is_err() || req_line.is_empty() {
+            return;
+        }
+        let path = req_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or("/")
+            .to_string();
+        let mut range_hdr: Option<String> = None;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':')
+                && k.eq_ignore_ascii_case("range")
+            {
+                range_hdr = Some(v.trim().to_string());
+            }
+        }
+        let send = |conn: &mut std::net::TcpStream, head: &str, body: &[u8]| {
+            let _ = conn.write_all(head.as_bytes());
+            let _ = conn.write_all(body);
+            bytes_sent.fetch_add(body.len(), Ordering::Relaxed);
+        };
+        match routes.get(&path) {
+            None => send(
+                conn,
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                &[],
+            ),
+            Some(Route::Redirect(loc)) => {
+                let h = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                send(conn, &h, &[]);
+            }
+            Some(Route::NoRange(data)) => {
+                let h = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    data.len()
+                );
+                send(conn, &h, data);
+            }
+            Some(Route::Flaky {
+                data,
+                attempts,
+                fail_first,
+            }) => {
+                if attempts.fetch_add(1, Ordering::SeqCst) < *fail_first {
+                    send(
+                        conn,
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        &[],
+                    );
+                } else {
+                    serve_range(conn, data, range_hdr.as_deref(), bytes_sent);
+                }
+            }
+            Some(Route::Data(data)) => serve_range(conn, data, range_hdr.as_deref(), bytes_sent),
+        }
+    }
+
+    fn serve_range(
+        conn: &mut std::net::TcpStream,
+        data: &[u8],
+        range: Option<&str>,
+        bytes_sent: &AtomicUsize,
+    ) {
+        if let Some(r) = range
+            && let Some(spec) = r.strip_prefix("bytes=")
+            && let Some((s, e)) = spec.split_once('-')
+            && let Ok(start) = s.parse::<usize>()
+        {
+            let total = data.len();
+            if start >= total {
+                let h = format!(
+                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = conn.write_all(h.as_bytes());
+                return;
+            }
+            let end = e.parse::<usize>().unwrap_or(total - 1).min(total - 1);
+            let slice = &data[start..=end];
+            let h = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                slice.len()
+            );
+            let _ = conn.write_all(h.as_bytes());
+            let _ = conn.write_all(slice);
+            bytes_sent.fetch_add(slice.len(), Ordering::Relaxed);
+            return;
+        }
+        let h = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            data.len()
+        );
+        let _ = conn.write_all(h.as_bytes());
+        let _ = conn.write_all(data);
+        bytes_sent.fetch_add(data.len(), Ordering::Relaxed);
+    }
+
+    #[test]
+    fn range_seek_and_byte_budget() {
+        let data: Vec<u8> = (0u32..(2 * 1024 * 1024)).map(|i| (i % 251) as u8).collect();
+        let mut routes = HashMap::new();
+        routes.insert("/big".into(), Route::Data(data.clone()));
+        routes.insert("/empty".into(), Route::Data(Vec::new()));
+        routes.insert("/redir".into(), Route::Redirect("/big".into()));
+        routes.insert(
+            "/flaky".into(),
+            Route::Flaky {
+                data: b"recovered".to_vec(),
+                attempts: Arc::new(AtomicUsize::new(0)),
+                fail_first: 2,
+            },
+        );
+        routes.insert(
+            "/stream".into(),
+            Route::NoRange(b"hello streaming world".to_vec()),
+        );
+        let srv = Server::start(routes);
+
+        // Read 1 KiB at start and 1 KiB near end of 2 MiB file: must transfer << 2 MiB.
+        let mut r = RemoteReader::open(format!("{}/big", srv.base)).unwrap();
+        let mut buf = [0u8; 1024];
+        r.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf[..], &data[..1024]);
+        r.seek(SeekFrom::Start(1_800_000)).unwrap();
+        r.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf[..], &data[1_800_000..1_801_024]);
+        let end_pos = r.seek(SeekFrom::End(-16)).unwrap();
+        assert_eq!(end_pos, (data.len() - 16) as u64);
+        let mut tail = [0u8; 16];
+        r.read_exact(&mut tail).unwrap();
+        assert_eq!(&tail[..], &data[data.len() - 16..]);
+        let sent = srv.bytes_sent.load(Ordering::Relaxed);
+        assert!(
+            sent < 700_000,
+            "expected partial transfer, got {sent} bytes"
+        );
+
+        // Lazy probe + SeekFrom::End on empty file (416).
+        let mut empty = RemoteReader::open_lazy(format!("{}/empty", srv.base)).unwrap();
+        assert_eq!(empty.seek(SeekFrom::End(0)).unwrap(), 0);
+        assert_eq!(empty.read(&mut buf).unwrap(), 0);
+
+        // 404 surfaces at open time.
+        let err = RemoteReader::open(format!("{}/nope", srv.base))
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        // 302 redirect.
+        let mut rr = RemoteReader::open(format!("{}/redir", srv.base)).unwrap();
+        rr.read_exact(&mut tail).unwrap();
+        assert_eq!(&tail[..], &data[..16]);
+
+        // 503 retry recovery.
+        assert_eq!(
+            read_bytes(&format!("{}/flaky", srv.base), 1024).unwrap(),
+            b"recovered"
+        );
+
+        // read_bytes size cap.
+        let cap_err = read_bytes(&format!("{}/big", srv.base), 100).unwrap_err();
+        assert_eq!(cap_err.kind(), io::ErrorKind::InvalidData);
+
+        // Non-Range server falls back to streaming and rejects seeks.
+        let mut sr = RemoteReader::open(format!("{}/stream", srv.base)).unwrap();
+        assert_eq!(
+            sr.seek(SeekFrom::Start(5)).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        let mut all = Vec::new();
+        sr.read_to_end(&mut all).unwrap();
+        assert_eq!(all, b"hello streaming world");
+    }
+}

@@ -2,9 +2,11 @@
 //!
 //! A sequence comes from `-T/--reference` when that FASTA has it. Otherwise
 //! (`cram_populate_ref`) the `@SQ` line's `M5` checksum is looked up in `REF_CACHE` and then in
-//! the local entries of `REF_PATH` (or `RAWDATA`, then `./`), and failing that its `UR` field is
-//! opened as a local FASTA. samx never downloads: remote `REF_PATH` entries and remote `UR`s are
-//! skipped (htslib 1.25 has no default remote `REF_PATH` either). Where htslib writes a missing
+//! the entries of `REF_PATH` (or `RAWDATA`, then `./`), and failing that its `UR` field is
+//! opened as a local FASTA. Remote `http(s)://` / `URL=http(s)://` `REF_PATH` entries are
+//! downloaded (when the `remote` feature is enabled), MD5-verified, and atomically cached into
+//! `REF_CACHE` when configured; remote `UR`s and `ftp://` entries are skipped (htslib 1.25 has no
+//! default remote `REF_PATH` either). Where htslib writes a missing
 //! `.fai` next to a `UR` FASTA, samx indexes it in memory.
 
 use std::collections::HashMap;
@@ -14,13 +16,15 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
+use noodles::bgzf;
 use noodles::fasta;
 use noodles::sam;
 
 use crate::header::Header;
+use crate::io::ByteStream;
 use noodles::cram::samx_log::log;
 
-type Fasta = fasta::io::IndexedReader<fasta::io::BufReader<File>>;
+type Fasta = fasta::io::IndexedReader<fasta::io::BufReader<ByteStream>>;
 
 #[derive(Clone, Debug, Default)]
 struct Sq {
@@ -120,18 +124,66 @@ fn resolve_fasta_paths(path: &Path) -> (PathBuf, PathBuf) {
     }
 }
 
-/// Open `path` as an indexed FASTA (`path.fai`, or an in-memory index when there is none).
-/// htslib's `ref##idx##fai` and `ref.fai` spellings work too.
+/// Open `path` as an indexed FASTA (`path.fai`, or an in-memory index when there is none for a
+/// local file). htslib's `ref##idx##fai` and `ref.fai` spellings and `http(s)://` URLs work too.
 pub(crate) fn open_fasta(path: &Path) -> io::Result<Fasta> {
-    let (fasta, fai) = resolve_fasta_paths(path);
-    let index = if fai.is_file() {
-        fasta::fai::fs::read(&fai)?
+    const MAX_INDEX_BYTES: u64 = 256 << 20;
+    let (fasta, fai, is_remote) = if let Some(s) = path.to_str()
+        && let Some((f, i)) = s.split_once("##idx##")
+        && crate::remote::is_url(f)
+    {
+        (PathBuf::from(f), PathBuf::from(i), true)
+    } else if let Some(s) = path.to_str()
+        && crate::remote::is_url(s)
+    {
+        let base = s.split_once('?').map_or(s, |(b, _)| b);
+        if base.ends_with(".fai") {
+            let f = s.strip_suffix(".fai").unwrap_or(s);
+            (PathBuf::from(f), PathBuf::from(s), true)
+        } else {
+            (
+                PathBuf::from(s),
+                PathBuf::from(crate::remote::append_ext(s, ".fai")),
+                true,
+            )
+        }
+    } else {
+        let (f, i) = resolve_fasta_paths(path);
+        (f, i, false)
+    };
+    let index = if is_remote || fai.is_file() {
+        let raw = crate::io::read_bytes(&fai, MAX_INDEX_BYTES)?;
+        fasta::fai::io::Reader::new(io::Cursor::new(&raw)).read_index()?
     } else {
         fasta::fs::index(&fasta)?
     };
-    fasta::io::indexed_reader::Builder::default()
-        .set_index(index)
-        .build_from_path(&fasta)
+    let stream = crate::io::open_stream(&fasta)?;
+    let is_gz = if is_remote {
+        let s = fasta.to_str().unwrap_or("");
+        let base = s.split_once('?').map_or(s, |(b, _)| b);
+        base.ends_with(".gz") || base.ends_with(".bgz")
+    } else {
+        let s = fasta.to_string_lossy();
+        s.ends_with(".gz") || s.ends_with(".bgz")
+    };
+    let reader = if is_gz {
+        let gzi = if is_remote {
+            PathBuf::from(crate::remote::append_ext(
+                fasta.to_str().unwrap_or(""),
+                ".gzi",
+            ))
+        } else {
+            let mut g = fasta.as_os_str().to_owned();
+            g.push(".gzi");
+            PathBuf::from(g)
+        };
+        let gzi_raw = crate::io::read_bytes(&gzi, MAX_INDEX_BYTES)?;
+        let gzi = bgzf::gzi::io::Reader::new(io::Cursor::new(&gzi_raw)).read_index()?;
+        fasta::io::BufReader::Bgzf(bgzf::io::IndexedReader::new(stream, gzi))
+    } else {
+        fasta::io::BufReader::Uncompressed(io::BufReader::new(stream))
+    };
+    Ok(fasta::io::IndexedReader::new(reader, index))
 }
 
 /// C's `strerror` text for an OS error (Rust appends " (os error N)").
@@ -448,9 +500,74 @@ impl Adapter {
 }
 
 impl Adapter {
-    /// `REF_CACHE`, then the local entries of `REF_PATH`: a file holding the bare sequence.
+    /// `REF_CACHE`, then the local and remote entries of `REF_PATH`: a file holding the bare
+    /// sequence. Remote `http(s)://` / `URL=http(s)://` downloads are MD5-verified and atomically
+    /// written into `REF_CACHE` when configured.
     fn by_md5(&self, m5: &str) -> Option<Vec<u8>> {
-        self.try_md5_paths(m5, read_seq)
+        if let Some(seq) = self.try_md5_paths(m5, read_seq) {
+            return Some(seq);
+        }
+        self.fetch_remote_md5(m5)
+    }
+
+    fn fetch_remote_md5(&self, m5: &str) -> Option<Vec<u8>> {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        const MAX_REF_BYTES: u64 = 2 << 30;
+        let path = match &self.ref_path {
+            Some(p) => p.to_string_lossy().into_owned(),
+            None => std::env::var("RAWDATA").unwrap_or_default(),
+        };
+        let want = m5.to_ascii_lowercase();
+        for dir in search_path(&path) {
+            let tmpl = dir.strip_prefix("URL=").unwrap_or(&dir);
+            if !crate::remote::is_url(tmpl) {
+                continue;
+            }
+            let url = expand_path(m5, tmpl, usize::MAX);
+            let Ok(mut seq) = crate::remote::read_bytes(&url, MAX_REF_BYTES) else {
+                continue;
+            };
+            seq.retain(|b| !b.is_ascii_whitespace());
+            seq.make_ascii_uppercase();
+            let mut md5 = noodles::cram::md5::Md5::new();
+            md5.update(&seq);
+            let got = digest_hex(md5.finalize());
+            if got != want {
+                continue;
+            }
+            if let Some(cache) = self.ref_cache.as_ref().and_then(|c| c.to_str())
+                && !cache.is_empty()
+            {
+                let dest = PathBuf::from(expand_path(m5, cache, usize::MAX));
+                if let Some(parent) = dest.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tmp = PathBuf::from(format!(
+                    "{}.tmp.{}.{}",
+                    dest.display(),
+                    std::process::id(),
+                    n
+                ));
+                let wrote = std::fs::File::create(&tmp)
+                    .and_then(|mut f| {
+                        f.write_all(&seq)?;
+                        f.sync_data()
+                    })
+                    .is_ok();
+                if wrote {
+                    let _ = std::fs::rename(&tmp, &dest);
+                } else {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+            return Some(seq);
+        }
+        None
     }
 
     fn try_md5_paths<T>(&self, m5: &str, mut f: impl FnMut(&Path) -> Option<T>) -> Option<T> {

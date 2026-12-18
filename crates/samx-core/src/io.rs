@@ -1,7 +1,7 @@
 //! Opening alignment inputs (SAM/BAM/CRAM, auto-detected like htslib) and outputs.
 
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use noodles::sam::alignment::RecordBuf;
@@ -29,6 +29,86 @@ pub fn create_file<P: AsRef<Path>>(path: P) -> io::Result<File> {
         return dev_file(d, true);
     }
     File::create(path.as_ref()).map_err(|e| dir_error(path.as_ref(), e))
+}
+
+/// A readable, seekable byte stream backed either by a local [`File`] or a buffered HTTP/HTTPS
+/// [`crate::remote::RemoteReader`].
+pub enum ByteStream {
+    Local(File),
+    #[cfg(feature = "remote")]
+    Remote(Box<crate::remote::RemoteReader>),
+}
+
+impl ByteStream {
+    /// Whether this stream points to a local directory.
+    pub fn is_dir(&self) -> io::Result<bool> {
+        match self {
+            Self::Local(f) => Ok(f.metadata()?.is_dir()),
+            #[cfg(feature = "remote")]
+            Self::Remote(_) => Ok(false),
+        }
+    }
+}
+
+impl Read for ByteStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Local(f) => f.read(buf),
+            #[cfg(feature = "remote")]
+            Self::Remote(r) => r.read(buf),
+        }
+    }
+}
+
+impl Seek for ByteStream {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        match self {
+            Self::Local(f) => f.seek(pos),
+            #[cfg(feature = "remote")]
+            Self::Remote(r) => r.seek(pos),
+        }
+    }
+}
+
+/// Open `path` as a local [`File`] or, when it is an `http://` or `https://` URL, as a buffered
+/// remote stream.
+pub fn open_stream<P: AsRef<Path>>(path: P) -> io::Result<ByteStream> {
+    let path = path.as_ref();
+    if let Some(url) = path.to_str().filter(|s| crate::remote::is_url(s)) {
+        #[cfg(feature = "remote")]
+        return Ok(ByteStream::Remote(Box::new(
+            crate::remote::RemoteReader::open(url)?,
+        )));
+        #[cfg(not(feature = "remote"))]
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("remote URLs require the `remote` Cargo feature: {url}"),
+        ));
+    }
+    Ok(ByteStream::Local(open_file(path)?))
+}
+
+/// Read an entire local file or `http(s)://` resource into memory, failing if it exceeds
+/// `max_bytes`.
+pub fn read_bytes<P: AsRef<Path>>(path: P, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let path = path.as_ref();
+    if let Some(url) = path.to_str().filter(|s| crate::remote::is_url(s)) {
+        return crate::remote::read_bytes(url, max_bytes);
+    }
+    let mut data = Vec::new();
+    open_file(path)?
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut data)?;
+    if data.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "file exceeds maximum supported size ({max_bytes} bytes): {}",
+                path.display()
+            ),
+        ));
+    }
+    Ok(data)
 }
 
 /// `std::fs::read`, failing with EISDIR for a directory on Windows (see [`open_file`]).
@@ -377,6 +457,12 @@ pub(crate) fn open_input_send(path: &str) -> io::Result<Box<dyn BufRead + Send>>
     if path == STDIO {
         crate::hts_log::set_opened_eof(crate::hts_log::check_eof_path(STDIO));
         return Ok(Box::new(BufReader::with_capacity(1 << 16, io::stdin())));
+    }
+    if crate::remote::is_url(path) {
+        let stream = open_stream(path)?;
+        // Avoid an extra suffix-Range round trip on every open; treat remote streams like pipes.
+        crate::hts_log::set_opened_eof(None);
+        return Ok(Box::new(BufReader::with_capacity(1 << 16, stream)));
     }
     // The error keeps its errno but displays as `strerror` alone, as the commands print it
     // after their own `: `.

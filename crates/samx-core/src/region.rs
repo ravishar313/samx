@@ -3,9 +3,11 @@
 //! Region strings follow htslib `hts_parse_region` (`chr`, `chr:beg-end`, `chr:beg`, `chr:beg-`,
 //! commas in numbers, `{name}` for names containing `:`, `*` = unmapped, `.` = everything).
 
-use std::fs::File;
+use crate::io::ByteStream;
 use std::io::{self, BufReader};
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 
 use noodles::csi::BinningIndex;
 use noodles::sam::alignment::RecordBuf;
@@ -327,16 +329,46 @@ fn no_random_access() -> io::Error {
     )
 }
 
+/// Load the index bytes for `path` (explicit `index` override, else `.csi` then `second`).
+/// For remote URLs, fetches directly into memory without touching the working directory.
+fn load_index_bytes(
+    path: &str,
+    index: Option<&str>,
+    second: &str,
+    max_bytes: u64,
+) -> io::Result<Vec<u8>> {
+    if let Some(explicit) = index {
+        return crate::io::read_bytes(explicit, max_bytes);
+    }
+    if crate::remote::is_url(path) {
+        for ext in [".csi", second] {
+            let direct = crate::remote::append_ext(path, ext);
+            if let Ok(raw) = crate::io::read_bytes(&direct, max_bytes) {
+                return Ok(raw);
+            }
+            if let Some(replaced) = crate::remote::replace_ext(path, ext)
+                && let Ok(raw) = crate::io::read_bytes(&replaced, max_bytes)
+            {
+                return Ok(raw);
+            }
+        }
+        return Err(no_random_access());
+    }
+    let ip = find_index(path, second).ok_or_else(no_random_access)?;
+    crate::io::read_bytes(&ip, max_bytes)
+}
+
 /// Record reader over a BGZF file indexed by virtual offsets: BAM, or BGZF SAM (htslib indexes
 /// `.sam.gz` with a BAI/CSI too).
 /// `cram::crai::fs::read`, faster: the gzip text is inflated in one go and the six integer
 /// columns parsed by hand. Anything the fast parser does not expect goes to noodles, so errors
 /// stay the same.
-fn read_crai(path: &Path) -> io::Result<cram::crai::Index> {
-    match read_crai_fast(path) {
-        Some(index) => Ok(index),
-        None => cram::crai::fs::read(path),
+fn read_crai_from_bytes(raw: &[u8]) -> io::Result<cram::crai::Index> {
+    if let Some(index) = read_crai_fast_bytes(raw) {
+        return Ok(index);
     }
+    cram::crai::io::Reader::new(flate2::read::MultiGzDecoder::new(io::Cursor::new(raw)))
+        .read_index()
 }
 
 /// Whether `path` starts with the CRAM magic (`false` when it cannot be read: opening it the
@@ -344,7 +376,7 @@ fn read_crai(path: &Path) -> io::Result<cram::crai::Index> {
 fn is_cram(path: &str) -> io::Result<bool> {
     use std::io::Read;
     let mut magic = [0u8; 4];
-    let Ok(mut f) = crate::io::open_file(path) else {
+    let Ok(mut f) = crate::io::open_stream(path) else {
         return Ok(false);
     };
     let mut got = 0;
@@ -357,16 +389,15 @@ fn is_cram(path: &str) -> io::Result<bool> {
     Ok(got == 4 && &magic == b"CRAM")
 }
 
-fn read_crai_fast(path: &Path) -> Option<cram::crai::Index> {
+fn read_crai_fast_bytes(raw: &[u8]) -> Option<cram::crai::Index> {
     use std::io::Read;
-    let raw = crate::io::read_file(path).ok()?;
     // One gzip member covering the whole file (as htslib writes it) inflates with libdeflate;
     // anything else goes through flate2 as before.
-    let text = match crate::index::deflate::gunzip_whole(&raw) {
+    let text = match crate::index::deflate::gunzip_whole(raw) {
         Some(text) => text,
         None => {
             let mut text = Vec::new();
-            flate2::read::GzDecoder::new(&raw[..])
+            flate2::read::GzDecoder::new(raw)
                 .read_to_end(&mut text)
                 .ok()?;
             text
@@ -498,15 +529,15 @@ fn eight_digits(b: [u8; 8]) -> (u64, usize) {
 
 /// The BGZF reader for region queries: inflating on `opts.threads` workers when threads are on
 /// (each seek restarts the read-ahead at the new offset, so records and errors are unchanged).
-fn bgzf_reader(path: &str, opts: &ReaderOptions) -> io::Result<BgzfReader<BufReader<File>>> {
-    let f = BufReader::new(crate::io::open_file(path)?);
+fn bgzf_reader(path: &str, opts: &ReaderOptions) -> io::Result<BgzfReader<BufReader<ByteStream>>> {
+    let f = BufReader::new(crate::io::open_stream(path)?);
     Ok(BgzfReader::with_threads(f, opts.threads.min(64) as i32))
 }
 
 enum BgzfRecords {
     /// The reader, and scratch space for raw records.
-    Bam(bam::io::Reader<BgzfReader<BufReader<File>>>, Vec<u8>),
-    SamGz(sam::io::Reader<BgzfReader<BufReader<File>>>),
+    Bam(bam::io::Reader<BgzfReader<BufReader<ByteStream>>>, Vec<u8>),
+    SamGz(sam::io::Reader<BgzfReader<BufReader<ByteStream>>>),
 }
 
 impl BgzfRecords {
@@ -553,7 +584,7 @@ enum Kind {
         index: Box<BamIndex>,
     },
     Cram {
-        reader: cram::io::Reader<File>,
+        reader: cram::io::Reader<ByteStream>,
         index: cram::crai::Index,
         /// htslib's name prefix for records stored without a name.
         prefix: Vec<u8>,
@@ -615,17 +646,12 @@ impl IndexedReader {
         } else {
             AlignmentReader::open(path, opts)?.format()
         };
-        let index_path = |second: &str| -> io::Result<PathBuf> {
-            match &index {
-                Some(i) => Ok(PathBuf::from(i)),
-                None => find_index(path, second).ok_or_else(no_random_access),
-            }
-        };
+        const MAX_INDEX_BYTES: u64 = 256 << 20;
         let mut header = None;
         let kind = match format {
             Format::Bam => {
-                let ip = index_path(".bai")?;
-                let index = Box::new(read_bam_index(&ip)?);
+                let raw = load_index_bytes(path, index.as_deref(), ".bai", MAX_INDEX_BYTES)?;
+                let index = Box::new(parse_bam_index(&raw, MAX_INDEX_BYTES)?);
                 let mut reader = bam::io::Reader::from(bgzf_reader(path, opts)?);
                 reader.read_header()?;
                 Kind::Bam {
@@ -634,8 +660,8 @@ impl IndexedReader {
                 }
             }
             Format::SamGz => {
-                let ip = index_path(".bai")?;
-                let index = Box::new(read_bam_index(&ip)?);
+                let raw = load_index_bytes(path, index.as_deref(), ".bai", MAX_INDEX_BYTES)?;
+                let index = Box::new(parse_bam_index(&raw, MAX_INDEX_BYTES)?);
                 let mut reader = sam::io::Reader::new(bgzf_reader(path, opts)?);
                 reader.read_header()?;
                 Kind::Bam {
@@ -644,13 +670,14 @@ impl IndexedReader {
                 }
             }
             Format::Cram => {
-                let ip = index_path(".crai")?;
-                let index = read_crai(&ip)?;
+                let raw = load_index_bytes(path, index.as_deref(), ".crai", MAX_INDEX_BYTES)?;
+                let index = read_crai_from_bytes(&raw)?;
                 let (repo, refs) = crate::cram_ref::repository(opts.reference.as_deref())?;
                 let refs = refs.shared(opts.shared_reference);
+                let stream = crate::io::open_stream(path)?;
                 let mut reader = cram::io::reader::Builder::default()
                     .set_reference_sequence_repository(repo)
-                    .build_from_path(path)?;
+                    .build_from_reader(stream);
                 reader.set_minimal_decoding(opts.minimal);
                 // Queries seek by the index, so the header container is only read when the
                 // caller has no header yet (then `read_header` hands it out).
@@ -911,7 +938,7 @@ impl IndexedReader {
         matches!(&self.kind, Kind::Bam { reader, .. } if matches!(**reader, BgzfRecords::Bam(..)))
     }
 
-    fn bam_parts(&mut self) -> (&mut BgzfReader<BufReader<File>>, &BamIndex) {
+    fn bam_parts(&mut self) -> (&mut BgzfReader<BufReader<ByteStream>>, &BamIndex) {
         match &mut self.kind {
             Kind::Bam { reader, index } => match &mut **reader {
                 BgzfRecords::Bam(r, _) => (r.get_mut(), &**index),
@@ -1236,7 +1263,7 @@ trait ChunkSrc {
 
 /// Raw BAM records ([`crate::raw::next_record`]).
 struct RawChunkSrc<'a> {
-    reader: &'a mut BgzfReader<BufReader<File>>,
+    reader: &'a mut BgzfReader<BufReader<ByteStream>>,
     rec: Vec<u8>,
     n_targets: i32,
     filter: Option<&'a crate::filter::RecordFilter>,
@@ -1397,7 +1424,7 @@ fn walk_chunks<S: ChunkSrc>(
 /// [min beg, max end), filtered to the spans with the same overlap test.
 #[allow(clippy::too_many_arguments)]
 fn cram_spans_raw(
-    reader: &mut cram::io::Reader<File>,
+    reader: &mut cram::io::Reader<ByteStream>,
     index: &cram::crai::Index,
     prefix: &[u8],
     minimal: bool,
@@ -1474,7 +1501,7 @@ struct CramGroup {
 /// containers in the same order, the same record filters, the same errors at the same point.
 #[allow(clippy::too_many_arguments)]
 fn cram_spans_raw_threaded(
-    reader: &mut cram::io::Reader<File>,
+    reader: &mut cram::io::Reader<ByteStream>,
     index: &cram::crai::Index,
     prefix: &[u8],
     minimal: bool,
@@ -1641,26 +1668,19 @@ pub(crate) fn read_binning_index(path: &std::path::Path) -> io::Result<Box<dyn B
 
 /// [`read_binning_index`], keeping the index concrete for [`BamIndex::offsets`].
 fn read_bam_index(path: &std::path::Path) -> io::Result<BamIndex> {
-    use std::io::Read;
-    // Cap index payloads before handing them to noodles, which pre-allocates `IndexMap`/`Vec`
-    // directly from header counts (`n_ref`, `n_bin`, `n_chunk`, `n_intv`) and OOMs on crafted
-    // files with huge counts.
     const MAX_INDEX_BYTES: u64 = 256 << 20;
-    let mut raw = Vec::new();
-    let mut f = crate::io::open_file(path)?;
-    f.by_ref().take(MAX_INDEX_BYTES + 1).read_to_end(&mut raw)?;
-    if raw.len() as u64 > MAX_INDEX_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "index file exceeds maximum supported size",
-        ));
-    }
+    let raw = crate::io::read_bytes(path, MAX_INDEX_BYTES)?;
+    parse_bam_index(&raw, MAX_INDEX_BYTES)
+}
+
+fn parse_bam_index(raw: &[u8], max_index_bytes: u64) -> io::Result<BamIndex> {
+    use std::io::Read;
     if raw.len() >= 2 && raw[..2] == [0x1f, 0x8b] {
         let mut dec = Vec::new();
-        bgzf::io::Reader::new(io::Cursor::new(&raw))
-            .take(MAX_INDEX_BYTES + 1)
+        bgzf::io::Reader::new(io::Cursor::new(raw))
+            .take(max_index_bytes + 1)
             .read_to_end(&mut dec)?;
-        if dec.len() as u64 > MAX_INDEX_BYTES {
+        if dec.len() as u64 > max_index_bytes {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "decompressed CSI index exceeds maximum supported size",
@@ -1668,11 +1688,11 @@ fn read_bam_index(path: &std::path::Path) -> io::Result<BamIndex> {
         }
         validate_csi_counts(&dec)?;
         Ok(BamIndex::Csi(
-            csi::io::Reader::new(io::Cursor::new(&raw)).read_index()?,
+            csi::io::Reader::new(io::Cursor::new(raw)).read_index()?,
         ))
     } else {
-        validate_bai_counts(&raw)?;
-        let i = bam::bai::io::Reader::new(io::Cursor::new(&raw)).read_index()?;
+        validate_bai_counts(raw)?;
+        let i = bam::bai::io::Reader::new(io::Cursor::new(raw)).read_index()?;
         let lidx = i
             .reference_sequences()
             .iter()

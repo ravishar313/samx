@@ -10,6 +10,10 @@ keywords.workspace = true
 categories.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["remote"]
+remote = ["samx-core/remote"]
+
 [dependencies]
 anyhow = "1.0.105"
 md-5 = "0.11.0"
@@ -24,7 +28,7 @@ noodles = { workspace = true }
 regex = { version = "1.13.2", default-features = false, features = ["std", "perf"] }
 # tview's interactive view (Ravi: crossterm, which also drives the Windows console).
 crossterm = { version = "0.29", default-features = false, features = ["events", "windows"] }
-samx-core = { path = "../samx-core" }
+samx-core = { path = "../samx-core", default-features = false }
 
 [target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
 # musl's default mallocng contends heavily across worker threads (especially CRAM decoding) and
