@@ -1678,7 +1678,7 @@ fn strerror(e: &io::Error) -> String {
 
 /// `full_path`: absolute paths as they are, others after the working directory.
 fn full_path(p: &str) -> String {
-    if p.starts_with('/') || p.contains("://") {
+    if std::path::Path::new(p).is_absolute() || p.starts_with('/') || p.contains("://") {
         return p.to_string();
     }
     match std::env::current_dir() {

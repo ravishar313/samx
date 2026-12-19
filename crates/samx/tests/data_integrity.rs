@@ -216,6 +216,11 @@ fn consensus_parallel_does_not_drop_contigs_on_custom_idx_or_remote_cram() {
     assert!(out_bam_idx.status.success());
     assert_eq!(out_bam_idx.stdout, base.stdout);
 
+    // Move the FASTA away from the path recorded in `@SQ UR:` so decoding must honor `--reference`.
+    let moved_ref = dir.join("moved_ref.fa");
+    std::fs::rename(&ref_fa, &moved_ref).unwrap();
+    std::fs::rename(dir.join("ref.fa.fai"), dir.join("moved_ref.fa.fai")).unwrap();
+
     // Parallel consensus on remote HTTP CRAM + `.crai`.
     let srv = start_file_server(dir.clone());
     let cram_url = format!("{}/in.cram", srv.base_url);
@@ -225,7 +230,7 @@ fn consensus_parallel_does_not_drop_contigs_on_custom_idx_or_remote_cram() {
             "-@",
             "2",
             "--reference",
-            ref_fa.to_str().unwrap(),
+            moved_ref.to_str().unwrap(),
             &cram_url,
         ])
         .output()
