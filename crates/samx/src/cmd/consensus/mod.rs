@@ -561,7 +561,9 @@ pub(crate) fn run_threads(args: &[String], extra: usize, workers: usize) -> Resu
         .find(|(n, _)| n.eq_ignore_ascii_case("decode_md"))
         .is_some_and(|(_, v)| atoi(v) == 0);
     let in_opts = InputOpts {
-        reference: ga.input_reference(),
+        reference: ga
+            .input_reference()
+            .or_else(|| opts.ref_fn.as_deref().map(std::path::PathBuf::from)),
         threads: if ga.threads_given {
             usize::try_from(ga.nthreads).unwrap_or(0)
         } else {
