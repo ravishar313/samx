@@ -1,6 +1,6 @@
 context:
   name: samx
-  version: "0.2.0"
+  version: "0.3.0"
 
 package:
   name: ${{ name }}
@@ -8,7 +8,7 @@ package:
 
 source:
   url: https://github.com/ravishar313/${{ name }}/archive/refs/tags/v${{ version }}.tar.gz
-  sha256: 07025eb07f2863671fcfdebb6606ef067bb41a27bcbceaa05dba0f4b0174892f
+  sha256: 8ccc37bf8eeb6e0d40d459e71d23487890cc1c06bb44676c1fa37925af8725e2
 
 build:
   number: 0

@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.28.0.schema.json
 
 PackageIdentifier: ravishar313.samx
-PackageVersion: 0.2.0
+PackageVersion: 0.3.0
 PackageLocale: en-US
 Publisher: ravishar313
 PublisherUrl: https://github.com/ravishar313
@@ -9,7 +9,7 @@ PublisherSupportUrl: https://github.com/ravishar313/samx/issues
 PackageName: samx
 PackageUrl: https://github.com/ravishar313/samx
 License: MIT OR Apache-2.0
-LicenseUrl: https://github.com/ravishar313/samx/blob/v0.2.0/LICENSE-MIT
+LicenseUrl: https://github.com/ravishar313/samx/blob/v0.3.0/LICENSE-MIT
 Copyright: Copyright (c) ravishar313
 ShortDescription: samtools-compatible CLI and library for SAM, BAM, and CRAM
 Description: |-
@@ -24,6 +24,6 @@ Tags:
   - genomics
   - sam
   - samtools
-ReleaseNotesUrl: https://github.com/ravishar313/samx/releases/tag/v0.2.0
+ReleaseNotesUrl: https://github.com/ravishar313/samx/releases/tag/v0.3.0
 ManifestType: defaultLocale
 ManifestVersion: 1.28.0
