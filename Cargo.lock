@@ -777,7 +777,7 @@ dependencies = [
 
 [[package]]
 name = "samx"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "crossterm",
@@ -794,7 +794,7 @@ dependencies = [
 
 [[package]]
 name = "samx-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64",
  "crc32fast",
