@@ -435,16 +435,32 @@ thread_local! {
     /// The EOF verdict of the input opened last on this thread, handed to the BGZF reader built
     /// from it.
     static OPENED_EOF: Cell<Option<bool>> = const { Cell::new(None) };
+    /// Whether the input opened last on this thread is a remote stream whose BGZF reader must
+    /// verify the trailing EOF marker when it reaches end-of-stream.
+    static OPENED_EOF_REMOTE: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Record the EOF verdict of the input just opened.
 pub fn set_opened_eof(v: Option<bool>) {
     OPENED_EOF.with(|c| c.set(v));
+    OPENED_EOF_REMOTE.with(|c| c.set(false));
+}
+
+/// Mark the input just opened as a remote stream that must verify the BGZF EOF marker at stream
+/// end (avoids an extra suffix-Range HTTP round trip on open while rejecting silent truncation).
+pub fn set_opened_eof_remote() {
+    OPENED_EOF.with(|c| c.set(None));
+    OPENED_EOF_REMOTE.with(|c| c.set(true));
 }
 
 /// The verdict recorded by the last open (once: a second call gets `None`).
 pub fn take_opened_eof() -> Option<bool> {
     OPENED_EOF.with(|c| c.take())
+}
+
+/// Whether the last open requested end-of-stream BGZF EOF verification (once).
+pub fn take_opened_eof_remote() -> bool {
+    OPENED_EOF_REMOTE.with(|c| c.replace(false))
 }
 
 /// `bam_hdr_read`'s warning when the BAM has no EOF block.

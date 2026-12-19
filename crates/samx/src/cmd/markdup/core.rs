@@ -866,7 +866,7 @@ impl<'a> Md<'a> {
         // chain_sort through glibc's (stable, merge-sort) qsort.
         list.sort_by(|a, b| {
             if a.len != b.len {
-                return ((a.len - b.len) as i32).cmp(&0);
+                return a.len.cmp(&b.len);
             }
             if a.len > 0 {
                 let o = self.part(a).cmp(self.part(b));
@@ -874,7 +874,7 @@ impl<'a> Md<'a> {
                     return o;
                 }
             }
-            (a.x.wrapping_sub(b.x) as i32).cmp(&0)
+            a.x.cmp(&b.x)
         });
         let res = self.chain_pass(&mut list, g);
         self.check = list;
@@ -901,14 +901,16 @@ impl<'a> Md<'a> {
             while curr < end_name_match {
                 let current_paired = has_mate(&self.e(list[curr].id).b);
                 let mut count = curr + 1;
-                while count < end_name_match && list[count].x - list[curr].x <= dist {
+                while count < end_name_match
+                    && i128::from(list[count].x) - i128::from(list[curr].x) <= i128::from(dist)
+                {
                     let (cur_opt, chk_opt) = (list[curr].opt, list[count].opt);
                     if cur_opt && chk_opt {
                         count += 1;
                         continue;
                     }
-                    let ydiff = (list[curr].y - list[count].y).abs();
-                    if ydiff > dist {
+                    let ydiff = (i128::from(list[curr].y) - i128::from(list[count].y)).abs();
+                    if ydiff > i128::from(dist) {
                         count += 1;
                         continue;
                     }

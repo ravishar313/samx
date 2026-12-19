@@ -295,6 +295,11 @@ pub(crate) fn cg_cigar(rec: &[u8]) -> Option<(usize, &[u8])> {
     cg_lookup(rec).ok().flatten()
 }
 
+/// Whether `rec` stores its real CIGAR in a `CG:B,I` aux tag (SAMv1 §4.2.2).
+pub fn has_cg_cigar(rec: &[u8]) -> bool {
+    cg_cigar(rec).is_some()
+}
+
 /// [`cg_cigar`], with `Err` where `bam_tag2cigar` fails: the CIGAR looks like a placeholder
 /// and the aux data is corrupted.
 #[inline]
