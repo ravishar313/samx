@@ -79,7 +79,7 @@ fn missing_out_reference(file_name: &str, path: Option<&str>, s: &Settings) -> R
             .chain(s.ga.reference.iter());
     use samx_core::hts_log;
     for r in refs {
-        let e = match samx_core::io::open_file(r) {
+        let e = match samx_core::io::open_stream(r) {
             Ok(_) => continue,
             Err(e) => hts_log::errno_text(&e),
         };
@@ -89,7 +89,7 @@ fn missing_out_reference(file_name: &str, path: Option<&str>, s: &Settings) -> R
                 format_args!("Failed to open the file {r} : {e}"),
             )
         };
-        if std::path::Path::new(&format!("{r}.fai")).exists() {
+        if !samx_core::remote::is_url(r) && std::path::Path::new(&format!("{r}.fai")).exists() {
             // `refs_load_fai`'s `perror` of the FASTA.
             hts_log::error_lines(&format!("{r}: {e}"));
         } else {
@@ -578,7 +578,15 @@ fn run_inner(argv: &[String]) -> Result<u8, Exit> {
         ));
         return Err(Exit(1));
     }
-    let mut reader = AlignmentReader::open(&s.fn_in, &ropts).map_err(|e| {
+    let mut reader = if s.fn_in.starts_with("htsget://")
+        && (!regions.is_empty() || s.is_header_only || s.fetch_pairs)
+    {
+        let hdr_url = region::htsget_header_url(&s.fn_in);
+        AlignmentReader::open(&hdr_url, &ropts).or_else(|_| AlignmentReader::open(&s.fn_in, &ropts))
+    } else {
+        AlignmentReader::open(&s.fn_in, &ropts)
+    }
+    .map_err(|e| {
         let m = errno_text(&e);
         if m.starts_with("failed to open") {
             error(m);

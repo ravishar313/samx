@@ -932,6 +932,7 @@ impl CramWriter {
             .loader
             .as_ref()
             .and_then(|l| l.primary_path())
+            .filter(|p| !p.to_str().is_some_and(crate::remote::is_url))
             .map(Path::to_path_buf);
         let mut k = 0;
         while k < want.len() {

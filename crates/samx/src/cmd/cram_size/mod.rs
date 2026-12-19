@@ -635,6 +635,25 @@ pub fn run(argv: &[String]) -> Result<u8> {
             fname,
             p.positional.is_empty(),
         )
+    } else if samx_core::remote::is_url(fname) {
+        let s = match samx_core::io::open_stream(fname) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!(
+                    "samtools cram_size: failed to open file '{fname}': {}",
+                    strerror(&e)
+                );
+                return Ok(1);
+            }
+        };
+        cram_size(
+            Reader::new(StreamSrc(s)).with_verbosity(verbosity),
+            &mut sink,
+            verbose,
+            encodings,
+            fname,
+            false,
+        )
     } else {
         let f = match samx_core::io::open_file(fname) {
             Ok(f) => f,

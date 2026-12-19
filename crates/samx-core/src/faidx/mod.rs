@@ -220,6 +220,11 @@ impl Faidx {
             "FASTQ"
         };
         const MAX_INDEX_BYTES: u64 = 256 << 20;
+        let (fn_, explicit_fai) = match fn_.split_once("##idx##") {
+            Some((f, i)) => (f, Some(i)),
+            None => (fn_, None),
+        };
+        let fnfai = fnfai.or(explicit_fai);
         let is_remote = crate::remote::is_url(fn_);
         let fai_default = if is_remote {
             crate::remote::append_ext(fn_, ".fai")

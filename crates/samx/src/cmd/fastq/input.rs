@@ -57,9 +57,15 @@ impl Source {
     pub fn open(path: &str, reference: Option<PathBuf>, threads: usize) -> io::Result<Self> {
         let path = path.split_once("##idx##").map_or(path, |(p, _)| p);
         let eof;
+        let is_remote = samx_core::remote::is_url(path);
         let stream: Box<dyn Read> = if path == "-" {
             eof = samx_core::hts_log::check_eof_path(path);
             Box::new(io::stdin())
+        } else if is_remote {
+            eof = None;
+            Box::new(samx_core::io::open_stream(path).inspect_err(|e| {
+                samx_core::hts_log::open_failed_io(path, e);
+            })?)
         } else {
             let mut f = samx_core::io::open_file(path).inspect_err(|e| {
                 samx_core::hts_log::open_failed_io(path, e);
@@ -82,8 +88,12 @@ impl Source {
             shared_reference: false,
         };
         samx_core::hts_log::set_opened_eof(eof);
+        if is_remote {
+            samx_core::hts_log::set_opened_eof_remote();
+        }
         let reader = AlignmentReader::from_reader(Box::new(br), &opts);
         samx_core::hts_log::take_opened_eof();
+        samx_core::hts_log::take_opened_eof_remote();
         let mut reader =
             reader.inspect_err(|e| samx_core::hts_log::reference_open_failed(path, e))?;
         if reader.format() == Format::Cram {

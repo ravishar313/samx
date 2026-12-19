@@ -85,7 +85,14 @@ pub(crate) fn hopen(name: &str) -> io::Result<File> {
 fn bgzf_check_eof<F: Read + Seek>(f: &mut F) -> i32 {
     let start = match f.stream_position() {
         Ok(pos) => pos,
-        Err(e) if e.kind() == io::ErrorKind::NotSeekable => return 2,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotSeekable | io::ErrorKind::Unsupported
+            ) =>
+        {
+            return 2;
+        }
         Err(_) => return -1,
     };
     let res = match f.seek(SeekFrom::End(-28)) {
@@ -97,7 +104,14 @@ fn bgzf_check_eof<F: Read + Seek>(f: &mut F) -> i32 {
                 -1
             }
         }
-        Err(e) if e.kind() == io::ErrorKind::NotSeekable => return 2,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotSeekable | io::ErrorKind::Unsupported
+            ) =>
+        {
+            return 2;
+        }
         // A file shorter than 28 bytes (EINVAL) has no EOF block.
         Err(e) if e.kind() == io::ErrorKind::InvalidInput => return 0,
         Err(_) => return -1,
@@ -146,7 +160,14 @@ fn cram_check_eof<F: Read + Seek>(f: &mut F, major: i32, minor: i32) -> i32 {
     };
     let start = match f.stream_position() {
         Ok(pos) => pos,
-        Err(e) if e.kind() == io::ErrorKind::NotSeekable => return 2,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotSeekable | io::ErrorKind::Unsupported
+            ) =>
+        {
+            return 2;
+        }
         Err(_) => return -1,
     };
     let res = match f.seek(SeekFrom::End(-(template.len() as i64))) {
@@ -159,7 +180,15 @@ fn cram_check_eof<F: Read + Seek>(f: &mut F, major: i32, minor: i32) -> i32 {
                 -1
             }
         }
-        Err(e) if e.kind() == io::ErrorKind::NotSeekable => return 2,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotSeekable | io::ErrorKind::Unsupported
+            ) =>
+        {
+            return 2;
+        }
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => return 0,
         Err(_) => return -1,
     };
     if f.seek(SeekFrom::Start(start)).is_err() {
@@ -321,17 +350,14 @@ impl<R: Read> TextIn<R> {
     }
 }
 
-#[cfg(windows)]
 struct Unseekable;
 
-#[cfg(windows)]
 impl Read for Unseekable {
     fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
         Ok(0)
     }
 }
 
-#[cfg(windows)]
 impl Seek for Unseekable {
     fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
         Err(io::Error::from(io::ErrorKind::NotSeekable))
@@ -361,6 +387,22 @@ impl Check {
     /// One file's failures.
     fn file(&self, name: &str) -> u8 {
         self.note(format!("checking {name}\n"));
+        let path = name.split_once("##idx##").map_or(name, |(p, _)| p);
+        if samx_core::remote::is_url(path) {
+            return match samx_core::io::open_stream(path) {
+                Ok(input) => {
+                    if path.starts_with("htsget://") {
+                        self.check(name, Some(input), &mut Unseekable)
+                    } else {
+                        match samx_core::io::open_stream(path) {
+                            Ok(mut eof_handle) => self.check(name, Some(input), &mut eof_handle),
+                            Err(_) => self.check(name, Some(input), &mut Unseekable),
+                        }
+                    }
+                }
+                Err(_) => self.check(name, None::<io::Empty>, &mut io::Cursor::new([0u8; 0])),
+            };
+        }
         match hopen(name).and_then(|f| Ok((f.try_clone()?, f))) {
             Ok((input, mut eof_handle)) => {
                 #[cfg(windows)]
