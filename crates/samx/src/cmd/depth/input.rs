@@ -898,7 +898,11 @@ fn feed(
                         return;
                     }
                     let mut keep = keep_for(&h);
-                    if is_cram.get() && path != "-" && keep.is_none() {
+                    if is_cram.get()
+                        && path != "-"
+                        && !samx_core::remote::is_url(path)
+                        && keep.is_none()
+                    {
                         drop(r);
                         let result = cramp::run(cram_params(path, &h, opts, None), &mut out);
                         out.finish(result);
@@ -952,6 +956,7 @@ fn feed(
                     }
                     let mut keep = keep_for(&h);
                     if let Some(idx) = r.cram_index()
+                        && !samx_core::remote::is_url(path)
                         && !matches!(reg, Region::Unmapped)
                         && keep.is_none()
                     {

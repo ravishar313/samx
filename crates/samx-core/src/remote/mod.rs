@@ -285,7 +285,7 @@ fn fetch_url_with_retry(
             Ok(resp) => {
                 let code = resp.status().as_u16();
                 if url.starts_with("s3://")
-                    && matches!(code, 301 | 400 | 403)
+                    && matches!(code, 301 | 307 | 400 | 403)
                     && !region_retried
                     && let Some(new_reg) = resp
                         .headers()
@@ -297,6 +297,25 @@ fn fetch_url_with_retry(
                 {
                     region_retried = true;
                     continue;
+                }
+                if url.starts_with("s3://")
+                    && code == 307
+                    && !region_retried
+                    && let Some(loc) = resp
+                        .headers()
+                        .get("location")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::trim)
+                        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+                {
+                    region_retried = true;
+                    let mut rreq = agent().get(loc);
+                    if let Some(r) = range {
+                        rreq = rreq.header("Range", r);
+                    }
+                    if let Ok(rresp) = rreq.call() {
+                        return Ok(rresp);
+                    }
                 }
                 if is_retryable_status(code) && attempt < MAX_RETRIES {
                     std::thread::sleep(Duration::from_millis(100u64 << attempt));

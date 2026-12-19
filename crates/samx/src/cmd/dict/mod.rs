@@ -149,7 +149,7 @@ fn open_maybe_gz(path: &str) -> io::Result<(Box<dyn BufRead>, bool)> {
     let raw: Box<dyn Read> = if path == "-" {
         Box::new(io::stdin())
     } else {
-        Box::new(samx_core::io::open_file(path)?)
+        Box::new(samx_core::io::open_stream(path)?)
     };
     open_maybe_gz_reader(BufReader::with_capacity(1 << 16, raw))
 }

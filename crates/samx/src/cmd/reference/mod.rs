@@ -147,7 +147,12 @@ pub(crate) fn run_threads(args: &[String], extra: usize) -> Result<u8> {
             filter: None,
         };
         match Input::open(fname, None, reg.is_some(), &opts) {
-            Ok(inp) if reg.is_none() && inp.format == Format::Sam && fname != "-" => {
+            Ok(inp)
+                if reg.is_none()
+                    && inp.format == Format::Sam
+                    && fname != "-"
+                    && !samx_core::remote::is_url(fname) =>
+            {
                 let h = inp.header.clone();
                 drop(inp);
                 sam::md2ref(fname, &h, &mut *out, verbose)

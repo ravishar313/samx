@@ -146,7 +146,45 @@ fn hmac_sha256(key: &[u8], msg: &[u8]) -> hmac::Tag {
     hmac::sign(&k, msg)
 }
 
-fn canonical_query(query: Option<&str>) -> String {
+fn percent_decode_once(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Ok(hex) = std::str::from_utf8(&b[i + 1..i + 3])
+            && let Ok(v) = u8::from_str_radix(hex, 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    out
+}
+
+fn percent_encode_bytes(bytes: &[u8], encode_slash: bool) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        let unreserved = b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'~')
+            || (!encode_slash && b == b'/');
+        if unreserved {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+pub(super) fn canonical_query(query: Option<&str>) -> String {
     let Some(q) = query.filter(|q| !q.is_empty()) else {
         return String::new();
     };
@@ -154,8 +192,14 @@ fn canonical_query(query: Option<&str>) -> String {
         .split('&')
         .filter(|p| !p.is_empty())
         .map(|p| match p.split_once('=') {
-            Some((k, v)) => (percent_encode(k, true), percent_encode(v, true)),
-            None => (percent_encode(p, true), String::new()),
+            Some((k, v)) => (
+                percent_encode_bytes(&percent_decode_once(k), true),
+                percent_encode_bytes(&percent_decode_once(v), true),
+            ),
+            None => (
+                percent_encode_bytes(&percent_decode_once(p), true),
+                String::new(),
+            ),
         })
         .collect();
     pairs.sort();
@@ -434,9 +478,23 @@ fn resolve_credentials(region: &str) -> Option<Credentials> {
     {
         return Some(cached.creds.clone());
     }
-    let fetched = load_web_identity(region)
+    static METADATA_NEGATIVE: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+    let neg_cache = METADATA_NEGATIVE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = neg_cache.lock()
+        && let Some(until) = *guard
+        && Instant::now() < until
+    {
+        return None;
+    }
+    let Some(fetched) = load_web_identity(region)
         .or_else(load_ecs_credentials)
-        .or_else(load_imds_credentials)?;
+        .or_else(load_imds_credentials)
+    else {
+        if let Ok(mut guard) = neg_cache.lock() {
+            *guard = Some(Instant::now() + Duration::from_secs(60));
+        }
+        return None;
+    };
     let creds = fetched.creds.clone();
     if let Ok(mut guard) = cache.lock() {
         *guard = Some(fetched);
@@ -451,17 +509,24 @@ pub(super) fn resolve_get(s3_url: &str) -> io::Result<(String, Vec<(String, Stri
     let enc_key = percent_encode(key, false);
     let custom_ep =
         env_nonempty("AWS_ENDPOINT_URL_S3").or_else(|| env_nonempty("AWS_ENDPOINT_URL"));
-    let path_style =
-        env_truthy("AWS_S3_FORCE_PATH_STYLE") || custom_ep.is_some() || bucket.contains('.');
+    let force_path_env = env_nonempty("AWS_S3_FORCE_PATH_STYLE");
+    let path_style = match force_path_env.as_deref() {
+        Some(v) => matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"),
+        None => custom_ep.is_some() || bucket.contains('.'),
+    };
 
     let (base_url, canonical_uri) = if let Some(ep) = custom_ep {
         let ep = ep.trim_end_matches('/');
+        let (scheme, rest) = ep.split_once("://").unwrap_or(("https", ep));
+        let (host, ep_path) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, ""),
+        };
         if path_style {
-            let uri = format!("/{enc_bucket}/{enc_key}");
-            (format!("{ep}{uri}"), uri)
+            let uri = format!("{ep_path}/{enc_bucket}/{enc_key}");
+            (format!("{scheme}://{host}{uri}"), uri)
         } else {
-            let (scheme, host) = ep.split_once("://").unwrap_or(("https", ep));
-            let uri = format!("/{enc_key}");
+            let uri = format!("{ep_path}/{enc_key}");
             (format!("{scheme}://{enc_bucket}.{host}{uri}"), uri)
         }
     } else if path_style {

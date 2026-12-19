@@ -332,8 +332,32 @@ pub(super) fn find_crai(path: &str) -> Option<String> {
 /// `cram_index_load` as `sam_index_load` calls it: the index of CRAM `name` (`file##idx##index`
 /// names its index), with htslib's message when it cannot be found or opened.
 pub(super) fn load_index(name: &str, nref: usize) -> Option<Index> {
-    let path = match name.split_once("##idx##") {
-        Some((_, i)) => i.to_string(),
+    let (data_path, explicit) = match name.split_once("##idx##") {
+        Some((p, i)) => (p, Some(i)),
+        None => (name, None),
+    };
+    if samx_core::remote::is_url(data_path) || explicit.is_some_and(samx_core::remote::is_url) {
+        const MAX_INDEX_BYTES: u64 = 256 << 20;
+        let raw = match region::load_index_bytes(data_path, explicit, ".crai", MAX_INDEX_BYTES) {
+            Ok(r) => r,
+            Err(_) => {
+                eprintln!("[E::cram_index_load] Could not retrieve index file for '{name}'");
+                return None;
+            }
+        };
+        let text = if raw.starts_with(&[0x1f, 0x8b]) {
+            let mut out = Vec::new();
+            flate2::read::MultiGzDecoder::new(&raw[..])
+                .read_to_end(&mut out)
+                .ok()?;
+            out
+        } else {
+            raw
+        };
+        return Index::parse(&text, nref).ok();
+    }
+    let path = match explicit {
+        Some(i) => i.to_string(),
         None => match find_crai(name) {
             Some(p) => p,
             None => {

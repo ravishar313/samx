@@ -73,6 +73,12 @@ fn write_index(path: &str, bytes: &[u8]) -> std::io::Result<()> {
 fn index_cram(input: &str, fn_idx: Option<&str>) -> bool {
     use samx_core::cram_write::{CraiError, build_crai, write_crai_to};
     let out = fn_idx.map_or_else(|| format!("{input}.crai"), str::to_string);
+    if samx_core::remote::is_url(&out) {
+        error(format!(
+            "cannot write index to remote URL \"{out}\"; specify a local output path with -o"
+        ));
+        return false;
+    }
     let write_fail = || match fn_idx {
         Some(f) => error(format!("failed to create or write index \"{f}\"")),
         None => error("failed to create or write index"),
@@ -93,7 +99,7 @@ fn index_cram(input: &str, fn_idx: Option<&str>) -> bool {
     let built = if input == "-" {
         build_crai(std::io::BufReader::new(std::io::stdin().lock()))
     } else {
-        match samx_core::io::open_file(input) {
+        match samx_core::io::open_stream(input) {
             Ok(f) => build_crai(std::io::BufReader::with_capacity(1 << 16, f)),
             Err(e) => {
                 error(format!("failed to open \"{input}\": {}", errno_text(&e)));
@@ -204,12 +210,18 @@ pub fn run(args: &[String]) -> Result<u8> {
         threads_given,
     };
     for input in &files[..n_files] {
+        let planned_out = fn_idx
+            .clone()
+            .unwrap_or_else(|| index::default_index_name(input, index::format_for(shift)));
+        if samx_core::remote::is_url(&planned_out) {
+            error(format!(
+                "cannot write index to remote URL \"{planned_out}\"; specify a local output path with -o"
+            ));
+            return Ok(1);
+        }
         match index::build_from_path(input, opts) {
             Ok(bytes) => {
-                let out = fn_idx
-                    .clone()
-                    .unwrap_or_else(|| index::default_index_name(input, index::format_for(shift)));
-                if write_index(&out, &bytes).is_err() {
+                if write_index(&planned_out, &bytes).is_err() {
                     match &fn_idx {
                         Some(f) => error(format!("failed to create or write index \"{f}\"")),
                         None => error("failed to create or write index"),
