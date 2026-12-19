@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
@@ -255,10 +256,11 @@ pub struct BgzfWriter {
 }
 
 impl BgzfWriter {
-    /// `threads` > 1 compresses on `threads - 1` extra worker threads (so total threads stay
-    /// within `threads`).
+    /// `threads` > 1 compresses on `threads` worker threads (`1` = single-threaded). Completed
+    /// blocks are written in order on the caller's thread, so no separate writer thread is
+    /// spawned.
     pub fn new(out: Output, level: i32, threads: usize) -> Self {
-        Self::with_extra_threads(out, level, threads.saturating_sub(1))
+        Self::with_extra_threads(out, level, if threads > 1 { threads } else { 0 })
     }
 
     /// Compress on `extra_threads` additional worker threads (`0` = single-threaded). Completed
@@ -298,15 +300,33 @@ impl BgzfWriter {
                                     None => {
                                         let ulen = job.data.len();
                                         let mut out = comp_pool.get();
-                                        let res = if ulen == 0 {
-                                            out.clear();
-                                            Ok(out)
-                                        } else {
-                                            compress_block(&mut comp, level, &job.data, &mut out)
+                                        let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+                                            if ulen == 0 {
+                                                out.clear();
+                                                Ok(out)
+                                            } else {
+                                                compress_block(
+                                                    &mut comp, level, &job.data, &mut out,
+                                                )
                                                 .map(|()| out)
-                                        };
+                                            }
+                                        }));
                                         raw_pool.put(job.data);
-                                        (res, ulen)
+                                        match outcome {
+                                            Ok(res) => (res, ulen),
+                                            Err(payload) => {
+                                                let _ = dtx.send(Done {
+                                                    seq: job.seq,
+                                                    comp: Err(io::Error::other(
+                                                        "BGZF compression thread panicked",
+                                                    )),
+                                                    ulen,
+                                                    entries: job.entries,
+                                                    init: job.init,
+                                                });
+                                                panic::resume_unwind(payload);
+                                            }
+                                        }
                                     }
                                 };
                                 if dtx
@@ -414,15 +434,16 @@ impl BgzfWriter {
         }
         while (self.seq - *next_seq) as usize >= *max_in_flight {
             let Ok(d) = done.recv() else {
-                return Err(failed
-                    .take()
-                    .unwrap_or_else(|| io::Error::other("BGZF compression threads stopped")));
+                return Err(match failed {
+                    Some(e) => io::Error::new(e.kind(), e.to_string()),
+                    None => io::Error::other("BGZF compression threads stopped"),
+                });
             };
             held.insert(d.seq, d);
             Self::flush_held(held, next_seq, sink, comp_pool, failed);
         }
-        if let Some(e) = failed.take() {
-            return Err(e);
+        if let Some(e) = failed.as_ref() {
+            return Err(io::Error::new(e.kind(), e.to_string()));
         }
         let sent = jobs.as_ref().is_some_and(|j| j.send(job).is_ok());
         if !sent {
@@ -635,6 +656,38 @@ mod tests {
             w.finish().unwrap();
             assert_eq!(*buf.lock().unwrap(), baseline);
         }
+    }
+
+    #[test]
+    fn write_error_stays_sticky_through_finish() {
+        struct FailAfter(usize);
+        impl Write for FailAfter {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(io::Error::new(io::ErrorKind::WriteZero, "disk full"));
+                }
+                let n = b.len().min(self.0);
+                self.0 -= n;
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut w = BgzfWriter::with_extra_threads(Box::new(FailAfter(32)), -1, 2);
+        let chunk = vec![b'A'; BLOCK_SIZE];
+        let mut saw_err = false;
+        for _ in 0..32 {
+            if w.write(&chunk).is_err() {
+                saw_err = true;
+            }
+        }
+        assert!(saw_err, "expected write error during writes");
+        assert!(
+            w.finish().is_err(),
+            "finish() must stay Err after an earlier write error"
+        );
     }
 
     #[test]

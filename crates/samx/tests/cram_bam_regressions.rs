@@ -134,6 +134,19 @@ fn issue_18_cram_multislice_region_queries_do_not_duplicate_records() {
     let out = samx(&["view", "-c", "-T", r, c, "c:1-4000"]);
     assert!(out.status.success(), "{out:?}");
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "200");
+
+    // depth -r and coverage -r on multi-slice CRAM must not duplicate/unsort containers.
+    let depth = samx(&["depth", "-r", "c:1-4000", "--reference", r, c]);
+    assert!(depth.status.success(), "depth -r failed: {depth:?}");
+    let depth_lines = String::from_utf8_lossy(&depth.stdout).lines().count();
+    assert_eq!(depth_lines, 4000);
+
+    let cov = samx(&["coverage", "-r", "c:1-4000", "--reference", r, c]);
+    assert!(cov.status.success(), "coverage -r failed: {cov:?}");
+    let cov_text = String::from_utf8_lossy(&cov.stdout);
+    let data_line = cov_text.lines().nth(1).expect("coverage row");
+    let cols: Vec<&str> = data_line.split('\t').collect();
+    assert_eq!(cols[3], "200", "coverage numreads mismatch: {cov_text}");
 }
 
 #[test]
@@ -264,6 +277,159 @@ fn issue_23_view_read_group_filter_on_cram() {
     assert!(out.status.success(), "{out:?}");
     let body_lines = String::from_utf8_lossy(&out.stdout).lines().count();
     assert_eq!(body_lines, 100);
+
+    // -R (file), -U (unselected), and CRAM output.
+    let rg_file = dir.path("rgs.txt");
+    fs::write(&rg_file, b"g1\n").unwrap();
+    let out_cram = dir.path("g1.cram");
+    let un_bam = dir.path("g2.bam");
+    let out = samx(&[
+        "view",
+        "-C",
+        "-T",
+        r,
+        "-R",
+        rg_file.to_str().unwrap(),
+        "-U",
+        un_bam.to_str().unwrap(),
+        "-o",
+        out_cram.to_str().unwrap(),
+        c,
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    let c1 = samx(&["view", "-c", "-T", r, out_cram.to_str().unwrap()]);
+    let c2 = samx(&["view", "-c", un_bam.to_str().unwrap()]);
+    assert_eq!(String::from_utf8_lossy(&c1.stdout).trim(), "300");
+    assert_eq!(String::from_utf8_lossy(&c2.stdout).trim(), "300");
+}
+
+#[test]
+fn issue_22_threaded_bam_and_samgz_output_byte_identical() {
+    let dir = TempDir::new("issue22");
+    let (ref_path, sam_path, cram_path, bam_path) = build_fixture(&dir);
+    let r = ref_path.to_str().unwrap();
+    let s = sam_path.to_str().unwrap();
+    let c = cram_path.to_str().unwrap();
+    let b = bam_path.to_str().unwrap();
+
+    // BAM output + --write-index identical across -@0, -@1, -@2, -@4.
+    let base_bam = dir.path("base.bam");
+    let out = samx(&[
+        "view",
+        "-b",
+        "-@0",
+        "--no-PG",
+        "--write-index",
+        "-T",
+        r,
+        "-o",
+        base_bam.to_str().unwrap(),
+        c,
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    let base_bytes = fs::read(&base_bam).unwrap();
+    let base_csi = fs::read(dir.path("base.bam.csi")).unwrap();
+
+    for n in [1, 2, 4] {
+        let p = dir.path(&format!("cram_t{n}.bam"));
+        let out = samx(&[
+            "view",
+            "-b",
+            &format!("-@{n}"),
+            "--no-PG",
+            "--write-index",
+            "-T",
+            r,
+            "-o",
+            p.to_str().unwrap(),
+            c,
+        ]);
+        assert!(out.status.success(), "-@{n}: {out:?}");
+        assert_eq!(fs::read(&p).unwrap(), base_bytes, "CRAM->BAM -@{n}");
+        assert_eq!(
+            fs::read(dir.path(&format!("cram_t{n}.bam.csi"))).unwrap(),
+            base_csi,
+            "CRAM->BAM csi -@{n}"
+        );
+    }
+
+    // -U split + reuse-blocks=1 + SAM.gz output across threads.
+    let u0_sel = dir.path("u0_sel.bam");
+    let u0_rej = dir.path("u0_rej.bam");
+    assert!(
+        samx(&[
+            "view",
+            "-b",
+            "-@0",
+            "--no-PG",
+            "-r",
+            "g1",
+            "-U",
+            u0_rej.to_str().unwrap(),
+            "-o",
+            u0_sel.to_str().unwrap(),
+            b,
+        ])
+        .status
+        .success()
+    );
+    let u4_sel = dir.path("u4_sel.bam");
+    let u4_rej = dir.path("u4_rej.bam");
+    assert!(
+        samx(&[
+            "view",
+            "-b",
+            "-@4",
+            "--no-PG",
+            "-r",
+            "g1",
+            "-U",
+            u4_rej.to_str().unwrap(),
+            "-o",
+            u4_sel.to_str().unwrap(),
+            b,
+        ])
+        .status
+        .success()
+    );
+    assert_eq!(fs::read(&u0_sel).unwrap(), fs::read(&u4_sel).unwrap());
+    assert_eq!(fs::read(&u0_rej).unwrap(), fs::read(&u4_rej).unwrap());
+
+    let r0 = dir.path("reuse0.bam");
+    let r2 = dir.path("reuse2.bam");
+    for (n, p) in [(0, &r0), (2, &r2)] {
+        let out = samx(&[
+            "view",
+            "-b",
+            &format!("-@{n}"),
+            "--no-PG",
+            "--output-fmt-option",
+            "reuse-blocks=1",
+            "-o",
+            p.to_str().unwrap(),
+            b,
+        ]);
+        assert!(out.status.success(), "reuse -@{n}: {out:?}");
+    }
+    assert_eq!(fs::read(&r0).unwrap(), fs::read(&r2).unwrap());
+
+    let gz0 = dir.path("out0.sam.gz");
+    let gz4 = dir.path("out4.sam.gz");
+    for (n, p) in [(0, &gz0), (4, &gz4)] {
+        let out = samx(&[
+            "view",
+            "-h",
+            &format!("-@{n}"),
+            "--no-PG",
+            "-O",
+            "sam.gz",
+            "-o",
+            p.to_str().unwrap(),
+            s,
+        ]);
+        assert!(out.status.success(), "sam.gz -@{n}: {out:?}");
+    }
+    assert_eq!(fs::read(&gz0).unwrap(), fs::read(&gz4).unwrap());
 }
 
 #[test]
@@ -286,7 +452,9 @@ fn issue_27_small_compat_fixes() {
     let dir = TempDir::new("issue27");
     let (_, _, cram_path, _) = build_fixture(&dir);
 
-    // 27a: view -H rejects non-alignment text (both file and stdin).
+    // 27a: view -H rejects non-alignment text (both file and stdin), blank lines, and
+    // non-numeric 11-column text, while still accepting valid headerless SAM with >64 KiB
+    // first lines or split pipe writes.
     let txt = dir.path("plain.txt");
     fs::write(&txt, b"hello world\n").unwrap();
     assert!(
@@ -299,6 +467,53 @@ fn issue_27_small_compat_fixes() {
             .status
             .success()
     );
+    assert!(!samx_stdin(&["view", "-H", "-"], b"\n").status.success());
+    assert!(
+        !samx_stdin(&["view", "-H", "-"], b"a\tb\tc\td\te\tf\tg\th\ti\tj\tk\n")
+            .status
+            .success()
+    );
+
+    let long_seq = "A".repeat(70_000);
+    let long_qual = "I".repeat(70_000);
+    let long_line = format!("r1\t4\t*\t0\t0\t*\t*\t0\t0\t{long_seq}\t{long_qual}\n");
+    let long_sam = dir.path("long_nohdr.sam");
+    fs::write(&long_sam, long_line.as_bytes()).unwrap();
+    let long_c = samx(&["view", "-c", long_sam.to_str().unwrap()]);
+    assert!(long_c.status.success(), "long headerless -c: {long_c:?}");
+    assert_eq!(String::from_utf8_lossy(&long_c.stdout).trim(), "1");
+    let long_h = samx(&["view", "-H", "--no-PG", long_sam.to_str().unwrap()]);
+    assert!(long_h.status.success(), "long headerless -H: {long_h:?}");
+
+    // Split pipe write for headerless SAM (first chunk < 11 tabs).
+    let piped_seq = "C".repeat(3_000);
+    let piped_qual = "I".repeat(3_000);
+    let piped_line = format!("r1\t4\t*\t0\t0\t*\t*\t0\t0\t{piped_seq}\t{piped_qual}\n");
+    for flag in ["-c", "-H"] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_samx"))
+            .args(["view", flag, "--no-PG", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn samx");
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(&piped_line.as_bytes()[..1200]).unwrap();
+            stdin.flush().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            stdin.write_all(&piped_line.as_bytes()[1200..]).unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "split pipe {flag}: {out:?}");
+    }
+
+    // FASTA input must not be rejected as garbage text by flagstat.
+    let fa = dir.path("reads.fa");
+    fs::write(&fa, b">r1\nACGTACGT\n").unwrap();
+    let fa_fs = samx(&["flagstat", fa.to_str().unwrap()]);
+    assert!(fa_fs.status.success(), "flagstat on FASTA: {fa_fs:?}");
+    assert!(String::from_utf8_lossy(&fa_fs.stdout).starts_with("1 + 0 in total"));
 
     // 27b: samx index in.cram out.crai overwrites an existing .crai file.
     let out_crai = dir.path("custom.crai");

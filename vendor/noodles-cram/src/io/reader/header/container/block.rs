@@ -50,7 +50,15 @@ where
         Vec::new()
     } else {
         match compression_method {
-            CompressionMethod::None => data,
+            CompressionMethod::None => {
+                if compressed_size != uncompressed_size {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid raw header block size",
+                    ));
+                }
+                data
+            }
             CompressionMethod::Gzip => {
                 if uncompressed_size > data.len().saturating_mul(1032).saturating_add(1024) {
                     return Err(io::Error::new(

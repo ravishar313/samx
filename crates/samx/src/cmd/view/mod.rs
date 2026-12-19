@@ -583,10 +583,12 @@ fn run_inner(argv: &[String]) -> Result<u8, Exit> {
             .as_deref()
             .is_some_and(|u| spec_compresses(s.out_spec(Some(u))));
     // Budget `-@ N` across input + output stages so total extra threads never exceed `N`.
+    // BGZF inflate is much faster than deflate, so for N < 4 (including the default of 3)
+    // keep inflate on the main thread and give all N workers to compression.
     let initial_in_threads = if s.is_header_only || total_threads == 0 {
         0
     } else if out_compresses || un_compresses {
-        if total_threads <= 1 {
+        if total_threads < 4 {
             0
         } else {
             (total_threads / 4).max(1)
@@ -594,9 +596,13 @@ fn run_inner(argv: &[String]) -> Result<u8, Exit> {
     } else if !s.is_count
         && main_spec.kind == OutKind::Sam
         && s.fn_un_out.is_none()
-        && total_threads > 1
+        && total_threads >= 2
     {
-        (total_threads / 3).max(1)
+        if total_threads == 2 {
+            0
+        } else {
+            (total_threads / 3).max(1)
+        }
     } else {
         total_threads
     };
@@ -642,7 +648,14 @@ fn run_inner(argv: &[String]) -> Result<u8, Exit> {
         (0, 0, 0)
     } else if out_compresses || un_compresses {
         let r_threads = match reader.format() {
-            Format::Bam | Format::SamGz => initial_in_threads,
+            Format::Bam => initial_in_threads,
+            Format::SamGz => {
+                // BgzfReader already holds `initial_in_threads`; avoid spawning a second
+                // SAM-parsing pool on top of it.
+                reader.set_threads(0);
+                ropts.threads = 0;
+                initial_in_threads
+            }
             Format::Cram => {
                 let r = if total_threads <= 1 {
                     0
@@ -655,7 +668,19 @@ fn run_inner(argv: &[String]) -> Result<u8, Exit> {
                 ropts.threads = r;
                 r
             }
-            Format::Sam | Format::Fastq | Format::Fasta => {
+            Format::Sam => {
+                // `for_each_sam` needs >1 thread to parallelize; only split off SAM parsing
+                // workers when enough budget remains for compression.
+                let r = if total_threads >= 6 {
+                    (total_threads / 4).max(2)
+                } else {
+                    0
+                };
+                reader.set_threads(r);
+                ropts.threads = r;
+                r
+            }
+            Format::Fastq | Format::Fasta => {
                 reader.set_threads(0);
                 ropts.threads = 0;
                 0
@@ -664,7 +689,7 @@ fn run_inner(argv: &[String]) -> Result<u8, Exit> {
         let rem = total_threads.saturating_sub(r_threads);
         match (out_compresses, un_compresses) {
             (true, true) => {
-                let un_w = usize::from(rem >= 2);
+                let un_w = rem / 2;
                 (rem - un_w, un_w, 0)
             }
             (true, false) => (rem, 0, 0),
@@ -673,7 +698,12 @@ fn run_inner(argv: &[String]) -> Result<u8, Exit> {
         }
     } else {
         match reader.format() {
-            Format::Bam | Format::SamGz => (0, 0, total_threads.saturating_sub(initial_in_threads)),
+            Format::Bam => (0, 0, total_threads.saturating_sub(initial_in_threads)),
+            Format::SamGz => {
+                reader.set_threads(0);
+                ropts.threads = 0;
+                (0, 0, 0)
+            }
             Format::Cram | Format::Sam | Format::Fastq | Format::Fasta => {
                 reader.set_threads(total_threads);
                 ropts.threads = total_threads;
@@ -695,19 +725,37 @@ fn run_inner(argv: &[String]) -> Result<u8, Exit> {
     let mut header = reader.read_header().map_err(|_| header_fail())?;
     if sam_input {
         strip_cr(&mut header).map_err(|_| header_fail())?;
-        // htslib's `sam_hdr_read` rejects a headerless text file whose first line is not a
-        // valid SAM record (fewer than 11 tab-separated fields).
-        if header.text().is_empty()
-            && let Some(body) = reader.sam_body()
-            && let Ok(buf) = body.fill_buf()
-            && !buf.is_empty()
-        {
-            let line = buf.split(|&b| b == b'\n').next().unwrap_or(&[]);
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            if !line.is_empty()
-                && !line.iter().any(|&b| b == 0 || b >= 0x80)
-                && line.split(|&b| b == b'\t').count() < 11
-            {
+        // For `-H` on a headerless text stream (no records will be read below), read the
+        // complete first line and verify it parses as a SAM alignment record, matching
+        // htslib's `sam_hdr_read` without breaking long (>64 KiB) or piped headerless lines.
+        if s.is_header_only && header.text().is_empty() {
+            let valid = if let Some(body) = reader.sam_body() {
+                let mut first_line = Vec::new();
+                match body.read_until(b'\n', &mut first_line) {
+                    Ok(0) | Err(_) => false,
+                    Ok(_) => {
+                        if first_line.ends_with(b"\r\n") {
+                            first_line.truncate(first_line.len() - 2);
+                            first_line.push(b'\n');
+                        } else if first_line.ends_with(b"\r") {
+                            first_line.pop();
+                        }
+                        if first_line == b"\n" || first_line.is_empty() {
+                            false
+                        } else {
+                            let mut rb = RecordBuf::default();
+                            noodles::sam::samx_log::muted(|| {
+                                noodles::sam::io::Reader::new(&first_line[..])
+                                    .read_record_buf(header.parsed(), &mut rb)
+                            })
+                            .is_ok_and(|n| n > 0)
+                        }
+                    }
+                }
+            } else {
+                false
+            };
+            if !valid {
                 return Err(header_fail());
             }
         }
@@ -987,7 +1035,7 @@ fn run_records(
     }
     // `--input-fmt-option filter=`: `sam_read1` and `sam_itr_next` drop the records it rejects
     // before view's own filters (and counts) see them.
-    let in_filter = super::htsopts::input_filter(&s.ga.in_opts, in_header);
+    let in_filter = super::htsopts::input_filter(&s.ga.in_opts, header);
     reader.set_filter(in_filter.clone());
     let need_index = idx_file.is_some() || !regions.is_empty() || s.multi_region;
     let mut indexed = None;
@@ -1180,7 +1228,7 @@ fn run_records(
         }
     } else if sequential
         && raw
-        && sam_par_threads > 0
+        && sam_par_threads > 1
         && reader.bam_stream().is_some()
         && in_filter.is_none()
         && sam_par::eligible(&mut ctx)
