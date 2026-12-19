@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import platform
+import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -44,6 +45,36 @@ SCRATCH = ROOT / ".tmp"
 def scratch() -> str:
     SCRATCH.mkdir(exist_ok=True)
     return str(SCRATCH)
+
+
+def provenance(bin_: Path | None = None) -> dict[str, str]:
+    """Best-effort git commit SHA and `samx --version` string for metrics provenance."""
+    info: dict[str, str] = {}
+    try:
+        r = subprocess.run(
+            ["git", "rev-parse", "--short=12", "HEAD"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            info["git_sha"] = r.stdout.strip()
+    except OSError:
+        pass
+    if bin_ is not None and bin_.exists():
+        try:
+            r = subprocess.run(
+                [str(bin_), "--version"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                info["samx_version"] = r.stdout.splitlines()[0].strip()
+        except OSError:
+            pass
+    return info
 
 
 _WIN_RESERVED = {"con", "prn", "aux", "nul", "conin$", "conout$"} | {

@@ -133,8 +133,7 @@ first record is the longest.
 Status: approved by Ravi (2026-12-13).
 
 ### 9. `head` / `quickcheck`: htsget redirects (Ravi, 2026-12-13)
-A valid htsget redirect is not followed (JSON parsing and multipart reads are not implemented);
-only the invalid-redirect case is tested. Status: approved by Ravi (2026-12-13).
+`samx` supports `htsget://` ticket JSON parsing, `http(s)://` and `data:` block streaming, and CLI region parameter translation (added in `v0.3.0` and unified remote I/O). The local offline `head` / `quickcheck` conformance suites still only test the invalid-redirect fixture against `samtools` (valid `htsget://` ticket streaming is verified by Rust loopback integration tests in `remote_cloud` and `remote_unified`). Status: approved by Ravi (2026-12-13).
 
 ### 10. CRAM `required_fields`: samx decodes every field (Ravi, 2026-12-13)
 htslib decodes only the CRAM data series a `required_fields` mask asks for and leaves stand-ins in

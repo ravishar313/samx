@@ -79,3 +79,22 @@ pub fn fuzz_records(data: &[u8]) {
         }
     }
 }
+
+/// Fuzz `view --output-fmt-option reuse-blocks=1` block scanner/copier on arbitrary BGZF bytes.
+/// Must never panic.
+pub fn fuzz_reuse_blocks(data: &[u8]) {
+    use std::io::{self, Cursor};
+
+    use samx_core::bgzf_out::{BgzfWriter, RawBlockReader};
+
+    let (skip, body) = match data {
+        [s, rest @ ..] => (usize::from(*s), rest),
+        [] => return,
+    };
+    let mut blocks = RawBlockReader::new(Cursor::new(body), 0);
+    let w = BgzfWriter::new(Box::new(io::sink()), 1, 1);
+    let mut copier = super::reuse::Copier::new(w, 3, Box::new(|_| Ok(true)), None);
+    let _ = copier.copy(&mut blocks, skip);
+    let (w, _) = copier.into_parts();
+    let _ = w.finish();
+}

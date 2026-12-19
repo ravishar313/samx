@@ -15,7 +15,7 @@ use super::{env_nonempty, env_truthy, get_with_retry, parse_content_range, statu
 
 const MAX_TICKET_BYTES: u64 = 16 << 20;
 
-struct TicketBlock {
+pub(super) struct TicketBlock {
     url: String,
     headers: Vec<(String, String)>,
 }
@@ -46,7 +46,7 @@ fn ticket_url(url: &str) -> io::Result<String> {
     Ok(format!("{scheme}://{rest}"))
 }
 
-fn decode_data_uri(uri: &str) -> io::Result<Vec<u8>> {
+pub(super) fn decode_data_uri(uri: &str) -> io::Result<Vec<u8>> {
     let rest = uri
         .strip_prefix("data:")
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid data: URI"))?;
@@ -86,7 +86,7 @@ fn percent_decode(s: &str) -> Vec<u8> {
     out
 }
 
-fn parse_ticket(text: &str) -> io::Result<VecDeque<TicketBlock>> {
+pub(super) fn parse_ticket(text: &str) -> io::Result<VecDeque<TicketBlock>> {
     let root = super::json::parse(text)?;
     let urls = root
         .get("htsget")

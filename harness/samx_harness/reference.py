@@ -148,3 +148,45 @@ def samtools_decode(path: Path) -> bytes | None:
         capture_output=True,
     )
     return r.stdout if r.returncode == 0 else None
+
+
+def _samtools_view_cram(path: Path, cwd: Path, flag: str) -> bytes | None:
+    """Run `samtools view <flag> --no-PG` on a CRAM file with `cwd` and `/data/small` mounted
+    so relative `@SQ UR:` / reference fixtures resolve as they did during generation."""
+    mounts = ["-v", f"{DATA}:/data:ro", "-v", f"{cwd}:/work:ro"]
+    try:
+        rel = path.resolve().relative_to(cwd.resolve()).as_posix()
+        target = f"/work/{rel}"
+    except ValueError:
+        mounts += ["-v", f"{path.parent}:/x:ro"]
+        target = f"/x/{path.name}"
+    r = subprocess.run(
+        ["docker", "run", "--rm", "--network=none", *mounts, "-w", "/work",
+         REFERENCE_IMAGE, "samtools", "view", flag, "--no-PG", target],
+        capture_output=True,
+    )
+    return r.stdout if r.returncode == 0 else None
+
+
+def samtools_decode_cram(path: Path, cwd: Path) -> bytes | None:
+    """Decode a CRAM file to SAM via reference samtools 1.25."""
+    return _samtools_view_cram(path, cwd, "-h")
+
+
+def samtools_header_cram(path: Path, cwd: Path) -> bytes | None:
+    """Decode a CRAM file's SAM header via reference samtools 1.25."""
+    return _samtools_view_cram(path, cwd, "-H")
+
+
+def samtools_index_bytes(target: Path, kind: str) -> bytes | None:
+    """Build a `.bai` or `.csi` index for `target` with reference samtools 1.25."""
+    flag = "-b" if kind == "bai" else "-c"
+    with tempfile.TemporaryDirectory(prefix="refidx-", dir=scratch()) as td:
+        r = subprocess.run(
+            ["docker", "run", "--rm", "--network=none",
+             "-v", f"{target.parent}:/x:ro", "-v", f"{td}:/out",
+             REFERENCE_IMAGE, "samtools", "index", flag, f"/x/{target.name}", f"/out/re.{kind}"],
+            capture_output=True,
+        )
+        out = Path(td) / f"re.{kind}"
+        return out.read_bytes() if r.returncode == 0 and out.exists() else None

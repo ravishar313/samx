@@ -24,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import perf
-from .paths import DATA, METRICS, ROOT, platform_name, scratch
+from .paths import DATA, METRICS, ROOT, platform_name, provenance, scratch
 
 # Python versions of perf.STDOUT_FILTER (lines dropped before hashing).
 DROP = {
@@ -119,6 +119,7 @@ def run(bin_: Path, subs: list[str], match: str | None) -> int:
         print(f"  FAIL {k}")
     out = METRICS / "results" / f"{platform_name()}-large.json"
     out.write_text(json.dumps({"at": datetime.now().isoformat(timespec="minutes"),
+                               **provenance(bin_),
                                "pass": total - len(failed), "total": total, "benches": results},
                               indent=1, sort_keys=True) + "\n")
     return 0 if not failed and not no_baseline and total else 1
@@ -352,6 +353,7 @@ def extra(bin_: Path, expect: bool, only: str | None) -> int:
     old = json.loads(out.read_text()).get("checks", {}) if only and out.exists() else {}
     merged = {k: v for k, v in {**old, **results}.items() if k in {c["id"] for c in EXTRA}}
     out.write_text(json.dumps({"at": datetime.now().isoformat(timespec="minutes"),
+                               **provenance(bin_),
                                "pass": sum(r["ok"] for r in merged.values()), "total": len(merged),
                                "checks": merged}, indent=1, sort_keys=True) + "\n")
     return 0 if n == len(results) else 1

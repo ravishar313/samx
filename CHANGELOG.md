@@ -5,6 +5,35 @@ All notable changes to `samx` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **Silent data-loss & corruption fixes**:
+  - `consensus`: fixed `whole_finished()` skipping non-existent BAMs and missing `.crai` loading so empty/remote/CRAM inputs are never silently skipped.
+  - Remote I/O integrity: enforced BGZF trailing EOF verification on remote inputs; validated HTTP `Content-Range`, `ETag` consistency across ranged reads, `416 Range Not Satisfiable`, and unseekable stream seeks in `RemoteReader`; enforced exact block lengths and rejected `200 OK` on `Range` requests in `htsget`.
+  - CRAM reference caching (`cram_ref`): validated 32-hex `M5` before building `REF_CACHE` paths, normalized M5 hex case, and used `create_new` atomic temp files.
+  - Ultra-long reads (`CG:B,I`): preserved `CG:B,I` proxy CIGARs across `set_cigar`, `fixmate` sanitize, and `view` edits instead of truncating `> 65,535`-op CIGARs.
+  - CRAM writer: fixed `apos0 += rem` tracking, guarded CRAM 2.0 rANS codec selection, guarded `no_ref=1` insertion quality writes, used `BYTE_ARRAY_LEN` for `Z`/`H` aux tags, and fixed `cram_md` `r != b'N'` mismatch logic.
+  - `view` (`reuse-blocks=1`): guarded stdin/`/dev/fd` paths from being treated as regular seekable files and ensured `stop_read_thread` cleanup on error.
+  - `markdup`: enforced strict total ordering and `i128` distance arithmetic to prevent overflow/non-deterministic duplicate selection.
+  - Filter expressions: wrapped POSIX character classes in `(?-u:...)` so non-ASCII bytes are not corrupted by UTF-8 regex matching.
+- **Unified remote I/O & cloud edge cases**:
+  - Wired remaining subcommands to `open_stream` and remote indexes (`stats`, `fastq`/`fasta`, `dict`, `cram-size`, `quickcheck`, `head`, `cat`, `reheader`, `index`, `depth`/`coverage`, `idxstats`, `samples -i`, `reference`, CRAM remote `-T`, and `Faidx::load3` `##idx##` splitting — correcting the `v0.3.0` note that listed `stats` early).
+  - Added `htsget://` CLI region query translation (`referenceName`/`start`/`end`, `class=header`).
+  - Negative-cached cloud metadata failures (IMDS/ECS/GCE, 60 s TTL), fixed S3 SigV4 `canonical_query` double-encoding, custom endpoint path prefix + `AWS_S3_FORCE_PATH_STYLE=0`, S3 `307 Temporary Redirect`, remote `.fai?query` handling, left-to-right `REF_PATH` precedence, and remote MD5 fallback.
+- **Genomics robustness**:
+  - Wired `--input-fmt-option ignore_md5=1` and `name_prefix=...` across `noodles-cram` (patch #51), `samx-core`, and CLI subcommands.
+  - Added fallible `try_reserve` / overflow OOM guards in BAQ (`pileup/baq.rs`) and `stats` (`stats/acc.rs`).
+  - Guarded CSI shift widths (`min_shift + 3 * depth >= 64`) in `rawbam.rs` and `region.rs`.
+  - Preserved 64-bit `@SQ LN >= 2^32` from BAM text headers in `RawBamReader` and streaming `index`.
+
+### Added
+- **Verification & fuzzing**:
+  - Non-circular `samtools 1.25` cross-reading in the harness for CRAM outputs and inline `.bai`/`.csi` indexes under `--cross-read`, spurious 0-byte output file detection, and git SHA / `samx` version provenance stamping in metrics JSON outputs.
+  - CI checks for `--no-default-features` offline builds and harness syntax.
+  - Multi-modality integration tests (`scientific_modalities`: PacBio HiFi `=`/`X` 15 kb reads, ONT 66,000-op `CG:B,I` + `MM`/`ML` base-mod tags, spliced RNA-seq `N` introns, 600× ultra-deep pileup, and CLI `reuse-blocks=1` + inline BAI parity).
+  - Five new fuzz targets (`remote_json`, `remote_htsget`, `baq_simd`, `view_reuse`, `view_sam_par`).
+
 ## [0.3.0]
 
 Native remote & cloud I/O release (synchronous, zero async runtime, self-contained TLS via `rustls` + `ring` across Linux `musl`, macOS, and Windows MSVC).
