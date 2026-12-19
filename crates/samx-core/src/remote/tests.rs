@@ -628,4 +628,27 @@ mod http_tests {
         let _ = std::net::TcpStream::connect(addr);
         let _ = handle.join();
     }
+
+    #[test]
+    fn s3_canonical_query_and_htsget_region_urls() {
+        // S3 canonical_query must not double-encode already percent-encoded values.
+        assert_eq!(
+            s3::canonical_query(Some("versionId=a%2Fb&list-type=2")),
+            "list-type=2&versionId=a%2Fb"
+        );
+        // htsget URL rewriting preserves unrelated params and replaces region/class.
+        assert_eq!(
+            crate::region::htsget_header_url("htsget://srv/reads/1?format=BAM&start=10"),
+            "htsget://srv/reads/1?format=BAM&class=header"
+        );
+        assert_eq!(
+            crate::region::htsget_region_url(
+                "htsget://srv/reads/1?format=BAM&class=header",
+                "chr1:alt",
+                Some(99),
+                Some(200)
+            ),
+            "htsget://srv/reads/1?format=BAM&referenceName=chr1%3Aalt&start=99&end=200"
+        );
+    }
 }

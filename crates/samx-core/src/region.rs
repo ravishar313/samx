@@ -331,7 +331,7 @@ fn no_random_access() -> io::Error {
 
 /// Load the index bytes for `path` (explicit `index` override, else `.csi` then `second`).
 /// For remote URLs, fetches directly into memory without touching the working directory.
-fn load_index_bytes(
+pub fn load_index_bytes(
     path: &str,
     index: Option<&str>,
     second: &str,
@@ -593,6 +593,77 @@ impl BgzfRecords {
     }
 }
 
+/// Percent-encode an htsget query parameter value (RFC 3986 unreserved characters pass through).
+fn encode_htsget_param(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Rewrite an `htsget://` URL's query parameters, dropping any existing `referenceName`, `start`,
+/// `end`, or `class` keys while preserving other parameters (e.g. `format=BAM`).
+fn rewrite_htsget_query(base: &str, extra: &[(&str, String)]) -> String {
+    let (without_frag, frag) = match base.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (base, None),
+    };
+    let (stem, existing) = match without_frag.split_once('?') {
+        Some((s, q)) => (s, Some(q)),
+        None => (without_frag, None),
+    };
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(q) = existing {
+        for pair in q.split('&').filter(|p| !p.is_empty()) {
+            let key = pair.split_once('=').map_or(pair, |(k, _)| k);
+            if !matches!(key, "referenceName" | "start" | "end" | "class") {
+                parts.push(pair.to_string());
+            }
+        }
+    }
+    for (k, v) in extra {
+        parts.push(format!("{k}={}", encode_htsget_param(v)));
+    }
+    let mut out = stem.to_string();
+    if !parts.is_empty() {
+        out.push('?');
+        out.push_str(&parts.join("&"));
+    }
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
+}
+
+/// Build an `htsget://` URL requesting only the header (`class=header`).
+pub fn htsget_header_url(base: &str) -> String {
+    rewrite_htsget_query(base, &[("class", "header".to_string())])
+}
+
+/// Build an `htsget://` URL requesting a GA4GH 0-based half-open region (`referenceName`, `start`,
+/// optional `end`).
+pub fn htsget_region_url(
+    base: &str,
+    reference_name: &str,
+    start_0: Option<u64>,
+    end_0: Option<u64>,
+) -> String {
+    let mut extra = vec![("referenceName", reference_name.to_string())];
+    if let Some(s) = start_0 {
+        extra.push(("start", s.to_string()));
+    }
+    if let Some(e) = end_0 {
+        extra.push(("end", e.to_string()));
+    }
+    rewrite_htsget_query(base, &extra)
+}
+
 enum Kind {
     Bam {
         reader: Box<BgzfRecords>,
@@ -604,6 +675,8 @@ enum Kind {
         /// htslib's name prefix for records stored without a name.
         prefix: Vec<u8>,
     },
+    #[cfg_attr(not(feature = "remote"), allow(dead_code))]
+    Htsget,
 }
 
 /// Indexed reader for BAM and BGZF SAM (BAI/CSI) and CRAM (CRAI).
@@ -673,6 +746,22 @@ impl IndexedReader {
             Some((p, i)) => (p, Some(i.to_string())),
             None => (path, index.map(str::to_string)),
         };
+        if path.starts_with("htsget://") {
+            #[cfg(not(feature = "remote"))]
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("htsget URLs require the `remote` Cargo feature: {path}"),
+            ));
+            #[cfg(feature = "remote")]
+            return Ok(Self {
+                path: path.to_string(),
+                opts: opts.clone(),
+                kind: Kind::Htsget,
+                header: known.cloned(),
+                cram_md: true,
+                filter: None,
+            });
+        }
         // The format only: CRAM by its magic (opening a CRAM reader sets up the reference).
         let format = if path != crate::io::STDIO && is_cram(path)? {
             Format::Cram
@@ -763,7 +852,17 @@ impl IndexedReader {
     pub fn read_header(&mut self) -> io::Result<Header> {
         match self.header.take() {
             Some(h) => Ok(h),
-            None => AlignmentReader::open(&self.path, &self.opts)?.read_header(),
+            None => {
+                if matches!(self.kind, Kind::Htsget) {
+                    let hdr_url = htsget_header_url(&self.path);
+                    if let Ok(mut r) = AlignmentReader::open(&hdr_url, &self.opts)
+                        && let Ok(h) = r.read_header()
+                    {
+                        return Ok(h);
+                    }
+                }
+                AlignmentReader::open(&self.path, &self.opts)?.read_header()
+            }
         }
     }
 
@@ -963,7 +1062,7 @@ impl IndexedReader {
                 index.reference_sequences().all(|r| r.metadata().is_none())
                     && index.unplaced_unmapped_record_count().unwrap_or(0) == 0
             }
-            Kind::Cram { .. } => false,
+            Kind::Cram { .. } | Kind::Htsget => false,
         }
     }
 
@@ -977,7 +1076,7 @@ impl IndexedReader {
                 BgzfRecords::Bam(r, _) => (r.get_mut(), &**index),
                 BgzfRecords::SamGz(_) => unreachable!("checked by is_bam"),
             },
-            Kind::Cram { .. } => unreachable!("checked by is_bam"),
+            Kind::Cram { .. } | Kind::Htsget => unreachable!("checked by is_bam"),
         }
     }
 
@@ -1224,6 +1323,38 @@ impl IndexedReader {
                 }
                 Ok(true)
             }
+            Kind::Htsget => {
+                for s in spans {
+                    let name = header
+                        .parsed()
+                        .reference_sequences()
+                        .get_index(s.tid)
+                        .map(|(n, _)| String::from_utf8_lossy(n).into_owned())
+                        .ok_or_else(|| io::Error::other("bad reference id"))?;
+                    let end = (s.end < POS_MAX).then_some(s.end);
+                    let url = htsget_region_url(&self.path, &name, Some(s.beg), end);
+                    let mut r = AlignmentReader::open(&url, &self.opts)?;
+                    r.set_decode_md(self.cram_md);
+                    let _ = r.read_header()?;
+                    let mut stopped = false;
+                    r.for_each_record_dyn(header.parsed(), &mut |rec| {
+                        if let Some(flt) = &filter
+                            && !flt.keep_buf(rec)?
+                        {
+                            return Ok(true);
+                        }
+                        if overlaps(rec, s.tid, s.beg, s.end) && !f(rec)? {
+                            stopped = true;
+                            return Ok(false);
+                        }
+                        Ok(true)
+                    })?;
+                    if stopped {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
         }
     }
 
@@ -1270,6 +1401,21 @@ impl IndexedReader {
             Kind::Cram { .. } => {
                 let mut stop = false;
                 self.scan(header, &mut |r| {
+                    if r.reference_sequence_id().is_none() && !f(r)? {
+                        stop = true;
+                        return Ok(false);
+                    }
+                    Ok(true)
+                })?;
+                Ok(!stop)
+            }
+            Kind::Htsget => {
+                let url = htsget_region_url(&self.path, "*", None, None);
+                let mut reader = AlignmentReader::open(&url, &self.opts)?;
+                reader.set_decode_md(self.cram_md);
+                let _ = reader.read_header()?;
+                let mut stop = false;
+                reader.for_each_record_dyn(header.parsed(), &mut |r| {
                     if r.reference_sequence_id().is_none() && !f(r)? {
                         stop = true;
                         return Ok(false);

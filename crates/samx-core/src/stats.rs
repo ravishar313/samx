@@ -845,12 +845,24 @@ pub fn parse_index(data: &[u8]) -> Option<IndexStats> {
 
 /// Load the index at `path` (see [`parse_index`]); `None` when it can't be read or parsed.
 pub fn load_index(path: &str) -> Option<IndexStats> {
-    load_index_bytes(&crate::io::read_file(path).ok()?)
+    const MAX_INDEX_BYTES: u64 = 256 << 20;
+    load_index_bytes(&crate::io::read_bytes(path, MAX_INDEX_BYTES).ok()?)
 }
 
 /// The index of the BAM `path` as `sam_index_load2(fp, path, explicit)` loads it, logging what
 /// htslib logs (`explicit`: the `-X` file; `path##idx##index` names one too).
 pub fn load_index_logged(path: &str, explicit: Option<&str>) -> Option<IndexStats> {
+    const MAX_INDEX_BYTES: u64 = 256 << 20;
+    let (data_path, idx_override) = match (explicit, path.split_once("##idx##")) {
+        (Some(i), _) => (path.split_once("##idx##").map_or(path, |(p, _)| p), Some(i)),
+        (None, Some((p, i))) => (p, Some(i)),
+        (None, None) => (path, None),
+    };
+    if crate::remote::is_url(data_path) || idx_override.is_some_and(crate::remote::is_url) {
+        let raw = crate::region::load_index_bytes(data_path, idx_override, ".bai", MAX_INDEX_BYTES)
+            .ok()?;
+        return load_index_bytes(&raw);
+    }
     let idx = crate::hts_log::find_index_logged(path, explicit, ".bai")?;
     let stats = load_index(&idx.to_string_lossy());
     if stats.is_none() {

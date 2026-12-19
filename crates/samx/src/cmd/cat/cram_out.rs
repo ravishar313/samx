@@ -13,12 +13,11 @@
 //! `.crai` index, with htslib's quirks: `-p` alone starts at the part's first container and copies
 //! to the end of the file, and a part with nothing in it ends the whole run with exit 0.
 
-use std::fs::File;
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
 
 use samx_core::cram_write::{CramOptions, CramWriter};
 use samx_core::header::{Header, line_tag};
-use samx_core::io::{AlignmentReader, ReaderOptions};
+use samx_core::io::{AlignmentReader, ByteStream, ReaderOptions};
 use samx_core::sort::record::{RawRecord, endpos};
 
 use super::cram::{HTS_IDX_NOCOOR, HTS_IDX_START, Index, load_index, region_span};
@@ -64,7 +63,7 @@ const E_HUFFMAN: i32 = 3;
 const E_BETA: i32 = 6;
 
 enum Stream {
-    File(BufReader<File>),
+    File(BufReader<ByteStream>),
     /// Standard input (with what was read to detect its format): no seeking back.
     Pipe(BufReader<Box<dyn Read>>),
 }
@@ -122,9 +121,10 @@ impl CramIn {
         } else if name == "-" {
             Stream::Pipe(BufReader::with_capacity(1 << 16, Box::new(io::stdin())))
         } else {
+            let path = name.split_once("##idx##").map_or(name, |(f, _)| f);
             Stream::File(BufReader::with_capacity(
                 1 << 16,
-                samx_core::io::open_file(name)?,
+                samx_core::io::open_stream(path)?,
             ))
         };
         let mut r = CramIn {

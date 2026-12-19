@@ -7,13 +7,13 @@
 //! container, so every CRAM codec works without a second implementation of them.
 
 use std::borrow::Cow;
-use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use flate2::Crc;
 use noodles::cram;
 use samx_core::header::Header;
+use samx_core::io::ByteStream;
 use samx_core::pileup::input::Itr;
 use samx_core::region::{self, Region};
 
@@ -36,9 +36,9 @@ pub(super) enum OpenFail {
 }
 
 enum Src {
-    /// A file and, for a regular file, its length (to skip blocks by seeking yet still fail on
-    /// a truncated one).
-    File(BufReader<File>, Option<u64>),
+    /// A local file or remote stream and, for a local regular file, its length (to skip blocks by
+    /// seeking yet still fail on a truncated one).
+    File(BufReader<ByteStream>, Option<u64>),
     Stdin(BufReader<io::Stdin>),
 }
 
@@ -85,11 +85,18 @@ pub(super) fn open(fname: &str) -> Result<Cram, OpenFail> {
     let mut src = if fname == "-" {
         Src::Stdin(BufReader::with_capacity(1 << 16, io::stdin()))
     } else {
-        let path = fname.strip_prefix("file://").unwrap_or(fname);
-        match samx_core::io::open_file(path) {
-            Ok(f) => {
-                let len = f.metadata().ok().filter(|m| m.is_file()).map(|m| m.len());
-                Src::File(BufReader::with_capacity(1 << 16, f), len)
+        let path = fname.split_once("##idx##").map_or(fname, |(f, _)| f);
+        let path = path.strip_prefix("file://").unwrap_or(path);
+        match samx_core::io::open_stream(path) {
+            Ok(s) => {
+                let len = match &s {
+                    ByteStream::Local(f) => {
+                        f.metadata().ok().filter(|m| m.is_file()).map(|m| m.len())
+                    }
+                    #[cfg(feature = "remote")]
+                    ByteStream::Remote(_) => None,
+                };
+                Src::File(BufReader::with_capacity(1 << 16, s), len)
             }
             Err(e) => return Err(OpenFail::Open(samx_core::sort::errno_text(&e))),
         }
@@ -523,16 +530,34 @@ pub(super) fn load_index(fname: &str, h: &Header) -> Option<Crai> {
         return missing();
     }
     let given = fname;
-    let fname = fname.split_once("##idx##").map_or(fname, |(f, _)| f);
-    let fname = fname.strip_prefix("file://").unwrap_or(fname);
-    let Some(path) = crai_path(fname) else {
-        return if given.contains("##idx##") {
-            None
-        } else {
-            missing()
-        };
+    let (data_path, explicit) = match fname.split_once("##idx##") {
+        Some((f, i)) => (f, Some(i)),
+        None => (fname, None),
     };
-    let recs = cram::crai::fs::read(&path).ok()?;
+    let recs = if samx_core::remote::is_url(data_path)
+        || explicit.is_some_and(samx_core::remote::is_url)
+    {
+        match region::load_crai(given, None) {
+            Ok(r) => r,
+            Err(_) => {
+                return if given.contains("##idx##") {
+                    None
+                } else {
+                    missing()
+                };
+            }
+        }
+    } else {
+        let fname = data_path.strip_prefix("file://").unwrap_or(data_path);
+        let Some(path) = crai_path(fname) else {
+            return if given.contains("##idx##") {
+                None
+            } else {
+                missing()
+            };
+        };
+        cram::crai::fs::read(&path).ok()?
+    };
     if recs.is_empty() {
         return None;
     }

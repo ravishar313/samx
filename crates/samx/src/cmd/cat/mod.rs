@@ -140,7 +140,7 @@ fn parse_args(args: &[String]) -> (Vec<Op>, Vec<String>) {
 /// `hts_readlines`: the lines of a (plain or gzip) text file, or the comma separated list after a
 /// leading `:` when no such file can be opened. Empty lines are skipped.
 fn read_lines(name: &str) -> Option<Vec<String>> {
-    if let Ok(raw) = samx_core::io::read_file(name) {
+    if let Ok(raw) = samx_core::io::read_bytes(name, 256 << 20) {
         return parse_lines(&raw);
     }
     name.strip_prefix(':')
@@ -187,8 +187,11 @@ struct Source {
 
 fn open_source(path: &str) -> io::Result<Source> {
     let is_stdin = path == "-";
+    let is_remote = samx_core::remote::is_url(path);
     let (inner, eof): (Box<dyn Read>, Option<bool>) = if is_stdin {
         (Box::new(io::stdin()), hts_log::check_eof_path(path))
+    } else if is_remote {
+        (Box::new(samx_core::io::open_stream(path)?), None)
     } else {
         let mut f = samx_core::io::open_file(path)?;
         let eof = hts_log::check_eof(&mut f);
@@ -207,10 +210,13 @@ fn open_source(path: &str) -> io::Result<Source> {
     } else {
         Kind::Other
     };
+    // Keep the opened stream for stdin (cannot reopen) and remote BAM (avoid a second fetch);
+    // remote CRAM is reopened as a seekable ByteStream by `cram_out::CramIn`.
+    let keep = is_stdin || (is_remote && matches!(kind, Kind::Bam(_)));
     Ok(Source {
         kind,
         eof,
-        stdin: is_stdin.then_some(r),
+        stdin: keep.then_some(r),
     })
 }
 
@@ -228,7 +234,7 @@ fn load_header_file(f: &str) -> Result<Header, HeaderError> {
     let opts = ReaderOptions::default();
     if f != "-" {
         let mut head = Vec::new();
-        samx_core::io::open_file(f)
+        samx_core::io::open_stream(f)
             .and_then(|file| file.take(1 << 16).read_to_end(&mut head))
             .map_err(|e| {
                 hts_log::open_failed_io(f, &e);
