@@ -126,7 +126,11 @@ impl Input {
         let chained: Stream = io::Cursor::new(head).chain(stream);
         if is_bam {
             let workers = if threads > 1 { threads as i32 } else { 0 };
-            crate::hts_log::set_opened_eof(eof);
+            if crate::remote::is_url(path) {
+                crate::hts_log::set_opened_eof_remote();
+            } else {
+                crate::hts_log::set_opened_eof(eof);
+            }
             let mut r = BgzfReader::with_read_thread(chained, workers);
             r.warn_if_eof_absent();
             let header = read_bam_header(&mut r).map_err(|e| {
@@ -152,6 +156,9 @@ impl Input {
             shared_reference: false,
         };
         let buffered: Box<dyn BufRead> = Box::new(BufReader::with_capacity(1 << 16, chained));
+        if crate::remote::is_url(path) {
+            crate::hts_log::set_opened_eof_remote();
+        }
         let mut reader = AlignmentReader::from_reader(buffered, &opts).map_err(|e| {
             crate::hts_log::reference_open_failed(path, &e);
             OpenError::Open(e)

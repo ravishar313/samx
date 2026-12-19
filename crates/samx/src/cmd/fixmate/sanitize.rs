@@ -189,27 +189,21 @@ pub fn sanitize(ref_lens: &[i64], rec: &mut Vec<u8>, flags: u32) -> Result<(), C
         }
     }
     if flags & FIX_CIGARX != 0 && rec.flag() & BAM_FUNMAP == 0 {
-        let s = rb::cigar_off(rec);
-        for i in 0..rec.n_cigar() {
-            let at = s + 4 * i;
-            let c = u32::from_le_bytes([rec[at], rec[at + 1], rec[at + 2], rec[at + 3]]);
-            let op = c & 0xf;
+        let mut ops = rb::cigar_ops(rec);
+        let mut changed = false;
+        for c in &mut ops {
+            let op = *c & 0xf;
             if op == BAM_CEQUAL || op == BAM_CDIFF {
-                let m = (c & !0xf) | BAM_CMATCH;
-                rec[at..at + 4].copy_from_slice(&m.to_le_bytes());
+                *c = (*c & !0xf) | BAM_CMATCH;
+                changed = true;
             }
+        }
+        if changed {
+            rb::set_cigar(rec, &ops);
         }
     }
     if flags & FIX_CIGDUP != 0 && rec.flag() & BAM_FUNMAP == 0 {
-        let cigf: Vec<u32> = {
-            let s = rb::cigar_off(rec);
-            (0..rec.n_cigar())
-                .map(|i| {
-                    let at = s + 4 * i;
-                    u32::from_le_bytes([rec[at], rec[at + 1], rec[at + 2], rec[at + 3]])
-                })
-                .collect()
-        };
+        let cigf = rb::cigar_ops(rec);
         let mut cigt: Vec<u32> = Vec::with_capacity(cigf.len());
         let mut last_op: u32 = u32::MAX;
         let mut last_len: i32 = 0;
@@ -235,11 +229,7 @@ pub fn sanitize(ref_lens: &[i64], rec: &mut Vec<u8>, flags: u32) -> Result<(), C
                 last_len = len;
             }
         }
-        if cigt.len() != cigf.len() {
-            rb::set_cigar(rec, &cigt);
-        } else if cigt != cigf {
-            // Same length but merged values (cannot happen without a merge shortening it), kept
-            // for completeness.
+        if cigt.len() != cigf.len() || cigt != cigf {
             rb::set_cigar(rec, &cigt);
         }
     }

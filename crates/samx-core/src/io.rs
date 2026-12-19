@@ -460,8 +460,8 @@ pub(crate) fn open_input_send(path: &str) -> io::Result<Box<dyn BufRead + Send>>
     }
     if crate::remote::is_url(path) {
         let stream = open_stream(path)?;
-        // Avoid an extra suffix-Range round trip on every open; treat remote streams like pipes.
-        crate::hts_log::set_opened_eof(None);
+        // Verify the trailing BGZF EOF block at end-of-stream (no extra open-time HTTP request).
+        crate::hts_log::set_opened_eof_remote();
         return Ok(Box::new(BufReader::with_capacity(1 << 16, stream)));
     }
     // The error keeps its errno but displays as `strerror` alone, as the commands print it
@@ -529,6 +529,7 @@ impl AlignmentReader {
         // The EOF verdict of this file belongs to its BGZF reader (taken there), not to whatever
         // reader is built next.
         crate::hts_log::take_opened_eof();
+        crate::hts_log::take_opened_eof_remote();
         let mut r = r.inspect_err(|e| crate::hts_log::reference_open_failed(path, e))?;
         r.set_name_prefix(path);
         Ok(r)

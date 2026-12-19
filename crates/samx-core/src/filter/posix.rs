@@ -49,11 +49,12 @@ fn translate(p: &str) -> Result<String, String> {
                 let start = out.len();
                 match e {
                     'w' | 'W' | 's' | 'S' | 'b' | 'B' => {
-                        out.push('\\');
+                        out.push_str("(?-u:\\");
                         out.push(e);
+                        out.push(')');
                     }
-                    '<' => out.push_str("\\b{start}"),
-                    '>' => out.push_str("\\b{end}"),
+                    '<' => out.push_str("(?-u:\\b{start})"),
+                    '>' => out.push_str("(?-u:\\b{end})"),
                     '`' => out.push_str("\\A"),
                     '\'' => out.push_str("\\z"),
                     '1'..='9' => return bad("Invalid back reference"),
@@ -312,5 +313,8 @@ mod tests {
         assert!(m("\\<foo\\>", "a foo b"));
         assert!(m("\\d", "d"));
         assert!(!m("\\d", "5"));
+        // Non-ASCII literal combined with POSIX/Perl shorthands (without regex unicode-perl tables).
+        assert!(m("é\\w+", "éabc"));
+        assert!(m("é\\s+\\<bar\\>", "é  bar "));
     }
 }

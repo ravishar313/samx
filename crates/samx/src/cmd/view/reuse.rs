@@ -338,6 +338,9 @@ pub(super) fn try_run(
         .as_deref()
         .is_some_and(|f| !f.is_empty() && f != "-");
     let eligible = reader.format() == Format::Bam
+        && s.fn_in != samx_core::io::STDIO
+        && !s.fn_in.starts_with("/dev/fd/")
+        && !s.fn_in.starts_with("/proc/self/fd/")
         && matches!(spec.kind, OutKind::Bam)
         && spec.header
         && spec.level != Some(0)
@@ -380,6 +383,10 @@ pub(super) fn try_run(
         && file.seek(SeekFrom::Start(start >> 16)).is_ok();
     if !seekable {
         return Ok(None);
+    }
+    // Stop `reader`'s background BGZF read-ahead thread now that reuse-blocks is taking over.
+    if let Some(bgzf) = reader.bam_stream() {
+        bgzf.stop_read_thread();
     }
 
     let threads = s.ga.threads().max(0) as usize;

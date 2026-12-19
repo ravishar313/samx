@@ -871,6 +871,8 @@ pub struct Reader<R> {
     pipeline: Option<Pipeline<R>>,
     /// `bgzf_check_EOF` of the file this was opened from (`Some(false)`: no EOF block).
     eof: Option<bool>,
+    /// Require an empty BGZF EOF block when reaching end-of-stream (set for remote streams).
+    require_eof_at_end: bool,
 }
 
 impl<R: Read> Reader<R> {
@@ -888,6 +890,7 @@ impl<R: Read> Reader<R> {
             upos: 0,
             pipeline: None,
             eof: crate::hts_log::take_opened_eof(),
+            require_eof_at_end: crate::hts_log::take_opened_eof_remote(),
         }
     }
 
@@ -964,6 +967,15 @@ impl<R: Read> Reader<R> {
         (self.block_address << 16) | (self.block_offset as u64 & 0xffff)
     }
 
+    /// Stop any background read-ahead thread so the underlying reader is no longer accessed.
+    pub fn stop_read_thread(&mut self) {
+        if let Some(p) = self.pipeline.as_mut()
+            && let Some(inner) = p.stop_reader()
+        {
+            self.inner = Some(inner);
+        }
+    }
+
     /// `bgzf_read_block`: load the next non-empty block; at EOF `block_length` becomes 0 and the
     /// address is left alone.
     fn read_block(&mut self) -> io::Result<()> {
@@ -973,6 +985,12 @@ impl<R: Read> Reader<R> {
                     Item::Eof => {
                         self.block_offset = 0;
                         self.block_length = 0;
+                        if self.require_eof_at_end && self.htell > 0 && !self.last_block_eof {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "[E::bgzf_read] Remote BGZF stream is truncated (EOF marker absent)",
+                            ));
+                        }
                         return Ok(());
                     }
                     Item::Err(e) => return Err(e),
@@ -1007,6 +1025,12 @@ impl<R: Read> Reader<R> {
             if block_length == 0 {
                 self.block_offset = 0;
                 self.block_length = 0;
+                if self.require_eof_at_end && self.htell > 0 && !self.last_block_eof {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "[E::bgzf_read] Remote BGZF stream is truncated (EOF marker absent)",
+                    ));
+                }
                 return Ok(());
             }
             self.htell += block_length as u64;

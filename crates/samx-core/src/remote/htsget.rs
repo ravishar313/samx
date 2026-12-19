@@ -11,7 +11,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 
 use super::json::Json;
-use super::{env_nonempty, env_truthy, get_with_retry, status_error};
+use super::{env_nonempty, env_truthy, get_with_retry, parse_content_range, status_error};
 
 const MAX_TICKET_BYTES: u64 = 16 << 20;
 
@@ -161,6 +161,42 @@ pub(super) fn open_stream(url: &str) -> io::Result<HtsgetStream> {
     })
 }
 
+struct ExactLengthReader<R> {
+    inner: R,
+    expected: u64,
+    read: u64,
+    url: String,
+}
+
+impl<R: Read> Read for ExactLengthReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n == 0 {
+            if self.read < self.expected {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "truncated htsget block (got {} of {} bytes) for {}",
+                        self.read, self.expected, self.url
+                    ),
+                ));
+            }
+            return Ok(0);
+        }
+        self.read += n as u64;
+        if self.read > self.expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "oversized htsget block (exceeded {} bytes) for {}",
+                    self.expected, self.url
+                ),
+            ));
+        }
+        Ok(n)
+    }
+}
+
 impl HtsgetStream {
     fn open_next(&mut self) -> io::Result<bool> {
         let Some(block) = self.remaining.pop_front() else {
@@ -171,12 +207,61 @@ impl HtsgetStream {
             self.current = Some(Box::new(Cursor::new(bytes)));
             return Ok(true);
         }
+        let sent_range = block
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("range"));
         let resp = get_with_retry(&block.url, None, &block.headers)?;
         let code = resp.status().as_u16();
+        if sent_range && code == 200 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "htsget block server ignored Range header (HTTP 200) for {}",
+                    block.url
+                ),
+            ));
+        }
         if code != 200 && code != 206 {
             return Err(status_error(&block.url, code));
         }
-        self.current = Some(Box::new(resp.into_body().into_reader()));
+        let content_len = resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok());
+        let range_len = if code == 206 {
+            resp.headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range)
+                .and_then(|c| c.span)
+                .map(|(s, e)| e - s + 1)
+        } else {
+            None
+        };
+        if let (Some(cl), Some(rl)) = (content_len, range_len)
+            && cl != rl
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "htsget block Content-Length {cl} != Content-Range length {rl} for {}",
+                    block.url
+                ),
+            ));
+        }
+        let reader = resp.into_body().into_reader();
+        if let Some(expected) = range_len.or(content_len) {
+            self.current = Some(Box::new(ExactLengthReader {
+                inner: reader,
+                expected,
+                read: 0,
+                url: block.url,
+            }));
+        } else {
+            self.current = Some(Box::new(reader));
+        }
         Ok(true)
     }
 }

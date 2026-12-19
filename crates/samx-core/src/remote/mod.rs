@@ -69,13 +69,45 @@ pub(crate) fn replace_ext(url: &str, ext: &str) -> Option<String> {
     })
 }
 
+/// Parsed HTTP `Content-Range` header (`bytes <start>-<end>/<total>` or `bytes */<total>`).
+#[cfg(any(feature = "remote", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ContentRange {
+    pub(super) span: Option<(u64, u64)>,
+    pub(super) total: Option<u64>,
+}
+
+/// Parse an HTTP `Content-Range` header (e.g. `bytes 0-99/1234`, `bytes 0-99/*`, or `bytes */0`).
+#[cfg(any(feature = "remote", test))]
+pub(super) fn parse_content_range(value: &str) -> Option<ContentRange> {
+    let rest = value.trim().strip_prefix("bytes ")?;
+    let (range_part, total_part) = rest.split_once('/')?;
+    let range_part = range_part.trim();
+    let total_part = total_part.trim();
+    let span = if range_part == "*" {
+        None
+    } else {
+        let (s, e) = range_part.split_once('-')?;
+        let start: u64 = s.trim().parse().ok()?;
+        let end: u64 = e.trim().parse().ok()?;
+        if end < start {
+            return None;
+        }
+        Some((start, end))
+    };
+    let total = if total_part == "*" {
+        None
+    } else {
+        Some(total_part.parse().ok()?)
+    };
+    Some(ContentRange { span, total })
+}
+
 /// Parse the total length from an HTTP `Content-Range` header (e.g. `bytes 0-99/1234` or
 /// `bytes */0`).
 #[cfg(any(feature = "remote", test))]
 fn parse_content_range_total(value: &str) -> Option<u64> {
-    let rest = value.trim().strip_prefix("bytes ")?;
-    let (_, total) = rest.split_once('/')?;
-    total.trim().parse().ok()
+    parse_content_range(value)?.total
 }
 
 #[cfg(feature = "remote")]
@@ -349,6 +381,7 @@ pub struct RemoteReader {
     url: String,
     pos: u64,
     len: Option<u64>,
+    etag: Option<String>,
     probed: bool,
     buf: Vec<u8>,
     buf_start: u64,
@@ -375,6 +408,7 @@ impl RemoteReader {
                 url,
                 pos: 0,
                 len: None,
+                etag: None,
                 probed: true,
                 buf: Vec::new(),
                 buf_start: 0,
@@ -386,6 +420,7 @@ impl RemoteReader {
             url,
             pos: 0,
             len: None,
+            etag: None,
             probed: false,
             buf: Vec::new(),
             buf_start: 0,
@@ -404,12 +439,47 @@ impl RemoteReader {
             url,
             pos: 0,
             len: None,
+            etag: None,
             probed: false,
             buf: Vec::new(),
             buf_start: 0,
             seq_window: MIN_WINDOW,
             stream: None,
         })
+    }
+
+    fn verify_consistency(&mut self, total: Option<u64>, etag: Option<&str>) -> io::Result<()> {
+        if let Some(t) = total {
+            if let Some(prev) = self.len
+                && prev != t
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "remote resource length changed while reading (was {prev}, now {t}): {}",
+                        self.url
+                    ),
+                ));
+            }
+            self.len = Some(t);
+        }
+        if let Some(tag) = etag.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(prev) = self.etag.as_deref()
+                && prev != tag
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "remote resource ETag changed while reading (was {prev}, now {tag}): {}",
+                        self.url
+                    ),
+                ));
+            }
+            if self.etag.is_none() {
+                self.etag = Some(tag.to_string());
+            }
+        }
+        Ok(())
     }
 
     /// Issue a 1-byte `GET Range` (works on presigned S3/GCS GET URLs where `HEAD` is forbidden)
@@ -478,11 +548,18 @@ impl RemoteReader {
         let range = format!("bytes={offset}-{end}");
         let resp = fetch_url_with_retry(&self.url, Some(&range))?;
         let code = resp.status().as_u16();
-        let total = resp
+        let cr_raw = resp
             .headers()
             .get("content-range")
             .and_then(|v| v.to_str().ok())
-            .and_then(parse_content_range_total);
+            .map(str::to_string);
+        let cr = cr_raw.as_deref().and_then(parse_content_range);
+        let total = cr.and_then(|c| c.total);
+        let etag = resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let content_len = resp
             .headers()
             .get("content-length")
@@ -491,22 +568,96 @@ impl RemoteReader {
         match code {
             206 => {
                 self.probed = true;
-                if let Some(t) = total {
-                    self.len = Some(t);
-                }
-                self.buf.clear();
+                self.verify_consistency(total, etag.as_deref())?;
+                let expected = if let Some(c) = cr {
+                    let Some((start, end)) = c.span else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid Content-Range on HTTP 206 for {}", self.url),
+                        ));
+                    };
+                    if start != offset {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "HTTP 206 Content-Range start {start} != requested offset {offset} for {}",
+                                self.url
+                            ),
+                        ));
+                    }
+                    let span_len = end - start + 1;
+                    if let Some(cl) = content_len
+                        && cl != span_len
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "HTTP 206 Content-Length {cl} != Content-Range length {span_len} for {}",
+                                self.url
+                            ),
+                        ));
+                    }
+                    Some(span_len)
+                } else if cr_raw.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "malformed Content-Range header on HTTP 206 for {}",
+                            self.url
+                        ),
+                    ));
+                } else {
+                    content_len
+                };
+                let max_read = expected
+                    .unwrap_or(self.seq_window as u64)
+                    .min(self.seq_window as u64);
+                let mut tmp = Vec::with_capacity(max_read.min(MAX_WINDOW as u64) as usize);
                 resp.into_body()
                     .into_reader()
-                    .take(self.seq_window as u64 + 1)
-                    .read_to_end(&mut self.buf)?;
+                    .take(max_read.saturating_add(1))
+                    .read_to_end(&mut tmp)?;
+                if let Some(exp) = expected {
+                    if (tmp.len() as u64) < exp {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            format!(
+                                "truncated HTTP 206 body (got {} of {exp} bytes) for {}",
+                                tmp.len(),
+                                self.url
+                            ),
+                        ));
+                    }
+                    if (tmp.len() as u64) > exp {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "oversized HTTP 206 body (expected {exp} bytes) for {}",
+                                self.url
+                            ),
+                        ));
+                    }
+                } else if tmp.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!("empty HTTP 206 body at offset {offset} for {}", self.url),
+                    ));
+                } else if tmp.len() > self.seq_window {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "HTTP 206 body exceeded requested range window ({} bytes) for {}",
+                            self.seq_window, self.url
+                        ),
+                    ));
+                }
+                self.buf = tmp;
                 self.buf_start = offset;
                 Ok(())
             }
             200 => {
                 self.probed = true;
-                if let Some(cl) = content_len {
-                    self.len = Some(cl);
-                }
+                self.verify_consistency(content_len, etag.as_deref())?;
                 if offset == 0 {
                     self.buf.clear();
                     self.buf_start = 0;
@@ -521,10 +672,20 @@ impl RemoteReader {
             }
             416 => {
                 self.probed = true;
-                if let Some(t) = total {
-                    self.len = Some(t);
-                } else {
-                    self.len = Some(offset);
+                if let Some(prev) = self.len
+                    && offset < prev
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "unexpected HTTP 416 at offset {offset} (resource length {prev}) for {}",
+                            self.url
+                        ),
+                    ));
+                }
+                self.verify_consistency(total, etag.as_deref())?;
+                if self.len.is_none() {
+                    self.len = Some(total.unwrap_or(offset));
                 }
                 self.buf.clear();
                 self.buf_start = offset;
@@ -578,9 +739,22 @@ impl Read for RemoteReader {
 #[cfg(feature = "remote")]
 impl Seek for RemoteReader {
     fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        if let SeekFrom::Current(0) = from {
+            return Ok(self.pos);
+        }
+        if self.stream.is_some() {
+            if let SeekFrom::Start(n) = from
+                && n == self.pos
+            {
+                return Ok(self.pos);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("remote stream is not seekable: {}", self.url),
+            ));
+        }
         let target = match from {
             SeekFrom::Start(n) => n,
-            SeekFrom::Current(0) => return Ok(self.pos),
             SeekFrom::Current(d) => self.pos.checked_add_signed(d).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -597,12 +771,6 @@ impl Seek for RemoteReader {
                 })?
             }
         };
-        if self.stream.is_some() && target != self.pos {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!("remote stream is not seekable: {}", self.url),
-            ));
-        }
         self.pos = target;
         Ok(target)
     }

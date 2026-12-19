@@ -361,6 +361,18 @@ fn load_index_bytes(
     crate::io::read_bytes(&ip, max_bytes)
 }
 
+/// Load a CRAM `.crai` index for `path` (local or remote URL, supporting `##idx##` and explicit
+/// `index`).
+pub fn load_crai(path: &str, index: Option<&str>) -> io::Result<cram::crai::Index> {
+    const MAX_INDEX_BYTES: u64 = 256 << 20;
+    let (data_path, explicit) = match path.split_once("##idx##") {
+        Some((p, i)) => (p, Some(i)),
+        None => (path, index),
+    };
+    let raw = load_index_bytes(data_path, explicit, ".crai", MAX_INDEX_BYTES)?;
+    read_crai_from_bytes(&raw)
+}
+
 /// Record reader over a BGZF file indexed by virtual offsets: BAM, or BGZF SAM (htslib indexes
 /// `.sam.gz` with a BAI/CSI too).
 /// `cram::crai::fs::read`, faster: the gzip text is inflated in one go and the six integer

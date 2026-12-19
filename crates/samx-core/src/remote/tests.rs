@@ -353,14 +353,174 @@ mod http_tests {
         let cap_err = read_bytes(&format!("{}/big", srv.base), 100).unwrap_err();
         assert_eq!(cap_err.kind(), io::ErrorKind::InvalidData);
 
-        // Non-Range server falls back to streaming and rejects seeks.
+        // Non-Range server falls back to streaming and rejects seeks (including SeekFrom::End).
         let mut sr = RemoteReader::open(format!("{}/stream", srv.base)).unwrap();
         assert_eq!(
             sr.seek(SeekFrom::Start(5)).unwrap_err().kind(),
             io::ErrorKind::Unsupported
         );
+        assert_eq!(
+            sr.seek(SeekFrom::End(-1)).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
         let mut all = Vec::new();
         sr.read_to_end(&mut all).unwrap();
         assert_eq!(all, b"hello streaming world");
+    }
+
+    #[test]
+    fn remote_reader_rejects_shifted_range_etag_change_midread_416_and_htsget_200_on_range() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let etag_calls = Arc::new(AtomicUsize::new(0));
+        let etag_bg = Arc::clone(&etag_calls);
+        let r416_calls = Arc::new(AtomicUsize::new(0));
+        let r416_bg = Arc::clone(&r416_calls);
+
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_bg.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut s) = stream else { break };
+                let mut buf = [0u8; 4096];
+                let Ok(n) = s.read(&mut buf) else { continue };
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/");
+                match path {
+                    "/shifted" => {
+                        // Requested bytes=0-..., server replies with mismatched start offset 5.
+                        let _ = s.write_all(
+                            b"HTTP/1.1 206 Partial Content\r\n\
+                              Content-Range: bytes 5-14/100\r\n\
+                              Content-Length: 10\r\n\r\n0123456789",
+                        );
+                    }
+                    "/trunc206" => {
+                        // Claims 100 bytes in Content-Range/Content-Length but closes after 4 bytes.
+                        let _ = s.write_all(
+                            b"HTTP/1.1 206 Partial Content\r\n\
+                              Content-Range: bytes 0-99/100\r\n\
+                              Content-Length: 100\r\n\r\nabcd",
+                        );
+                    }
+                    "/etag_flip" => {
+                        let c = etag_bg.fetch_add(1, Ordering::SeqCst);
+                        if c == 0 {
+                            let _ = s.write_all(
+                                b"HTTP/1.1 206 Partial Content\r\n\
+                                  Content-Range: bytes 0-9/100\r\n\
+                                  Content-Length: 10\r\n\
+                                  ETag: \"v1\"\r\n\r\n0123456789",
+                            );
+                        } else {
+                            let _ = s.write_all(
+                                b"HTTP/1.1 206 Partial Content\r\n\
+                                  Content-Range: bytes 10-19/100\r\n\
+                                  Content-Length: 10\r\n\
+                                  ETag: \"v2\"\r\n\r\nabcdefghij",
+                            );
+                        }
+                    }
+                    "/mid416" => {
+                        let c = r416_bg.fetch_add(1, Ordering::SeqCst);
+                        if c == 0 {
+                            let _ = s.write_all(
+                                b"HTTP/1.1 206 Partial Content\r\n\
+                                  Content-Range: bytes 0-9/100\r\n\
+                                  Content-Length: 10\r\n\r\n0123456789",
+                            );
+                        } else {
+                            let _ = s.write_all(
+                                b"HTTP/1.1 416 Range Not Satisfiable\r\n\
+                                  Content-Range: bytes */10\r\n\
+                                  Content-Length: 0\r\n\r\n",
+                            );
+                        }
+                    }
+                    "/htsget_ticket" => {
+                        let body = format!(
+                            r#"{{"htsget":{{"format":"BAM","urls":[{{"url":"http://{addr}/htsget_block","headers":{{"Range":"bytes=0-3"}}}}]}}}}"#
+                        );
+                        let hdr =
+                            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                        let _ = s.write_all(hdr.as_bytes());
+                        let _ = s.write_all(body.as_bytes());
+                    }
+                    "/htsget_block" => {
+                        // Ignores Range header and responds 200 OK with the whole file.
+                        let _ = s.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\nENTIRE_FILE_BODY",
+                        );
+                    }
+                    _ => {
+                        let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                    }
+                }
+            }
+        });
+
+        let base = format!("http://{addr}");
+
+        // Shifted Content-Range start must error with InvalidData.
+        let e = RemoteReader::open(format!("{base}/shifted"))
+            .err()
+            .expect("shifted range must fail");
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+
+        // Truncated 206 body must error.
+        let e = RemoteReader::open(format!("{base}/trunc206"))
+            .err()
+            .expect("truncated 206 must fail");
+        assert!(
+            e.kind() == io::ErrorKind::UnexpectedEof || e.kind() == io::ErrorKind::Other,
+            "unexpected kind: {:?}",
+            e.kind()
+        );
+
+        // ETag change between Range fetches must error with InvalidData.
+        let mut r = RemoteReader::open(format!("{base}/etag_flip")).unwrap();
+        let mut b10 = [0u8; 10];
+        r.read_exact(&mut b10).unwrap();
+        let e = r.read_exact(&mut b10).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+
+        // Mid-read 416 at offset < known_len must error with UnexpectedEof.
+        let mut r = RemoteReader::open(format!("{base}/mid416")).unwrap();
+        r.read_exact(&mut b10).unwrap();
+        let e = r.read_exact(&mut b10).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof);
+
+        // htsget block server returning 200 OK on a Range request must error with InvalidData.
+        // SAFETY: test runs single-threaded for HTSGET_INSECURE.
+        unsafe { std::env::set_var("HTSGET_INSECURE", "1") };
+        let mut hr = RemoteReader::open(format!("htsget://{addr}/htsget_ticket")).unwrap();
+        let mut out = Vec::new();
+        let e = hr.read_to_end(&mut out).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            hr.seek(SeekFrom::End(-1)).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = handle.join();
     }
 }
