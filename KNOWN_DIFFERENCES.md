@@ -132,9 +132,12 @@ reorder groups. samx keeps comparing the emulated buffer in place. Cases only us
 first record is the longest.
 Status: approved by Ravi (2026-12-13).
 
-### 9. `head` / `quickcheck`: htsget redirects (Ravi, 2026-12-13)
-A valid htsget redirect is not followed (JSON parsing and multipart reads are not implemented);
-only the invalid-redirect case is tested. Status: approved by Ravi (2026-12-13).
+### 9. `head` / `quickcheck`: htsget redirects — Retired
+Previously `samx` did not implement `htsget://` redirects. `htsget://` ticket JSON parsing,
+`http(s)://` and `data:` block streaming, and CLI region parameter translation are now implemented
+(`v0.3.0` + unified remote I/O), verified by Rust loopback integration tests in `remote_cloud` and
+`remote_unified`.
+Status: retired (no longer a difference from samtools).
 
 ### 10. CRAM `required_fields`: samx decodes every field (Ravi, 2026-12-13)
 htslib decodes only the CRAM data series a `required_fields` mask asks for and leaves stand-ins in
@@ -184,3 +187,15 @@ Status: approved by Ravi (2026-12-13).
 inputs as samtools does (cases `cram-v*`), but cannot write CRAM 4.0 (experimental in htslib), so
 `cat` with CRAM 4.0 inputs exits 1 with "CRAM version 4.0 is not supported". No case covers it.
 Status: approved by Ravi (2026-12-13).
+
+### 15. Remote BGZF / CRAM streams of unknown length without a trailing EOF block (Ravi, 2026-12-24)
+When a remote BAM, BGZF SAM, or CRAM stream supplies a verified byte length (`Content-Length` or
+`Content-Range`) and finishes intact without the 28-byte BGZF EOF marker (or CRAM EOF container),
+`samx` warns and exits 0, matching local files and `samtools`. When the remote stream has unknown
+length (for example, chunked HTTP transfer encoding without `Content-Length`, or an `htsget://`
+body stream excluding `class=header` probes), a silent mid-stream connection drop at a block or
+container boundary is indistinguishable from a missing EOF marker; `samx` therefore exits 1 with
+an `UnexpectedEof` error by default to prevent silent truncation in pipelines, unless
+`SAMX_ALLOW_MISSING_EOF=1` is set (which downgrades it to a warning and exit 0). Short bodies that
+deliver fewer bytes than `Content-Length` / `Content-Range` promised always exit 1 with no opt-out.
+Status: approved by Ravi (2026-12-24).

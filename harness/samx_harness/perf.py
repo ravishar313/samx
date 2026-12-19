@@ -32,7 +32,7 @@ import tomllib
 from datetime import datetime
 from pathlib import Path
 
-from .paths import DATA, METRICS, REFERENCE_IMAGE, ROOT, scratch
+from .paths import DATA, METRICS, REFERENCE_IMAGE, ROOT, provenance, scratch
 
 LARGE = Path(os.environ.get("SAMX_LARGE_DIR", "/data/shared/samx-data/large"))
 
@@ -134,6 +134,7 @@ def run(sub: str, bin_: Path, runs: int = 5, refresh: bool = False, match: str |
         # docker bind-mount a missing path (hyperfine then fails with "No such file").
         frozen = Path(tmp) / "samx-under-test"
         shutil.copy2(bin_, frozen)
+        prov = provenance(frozen)
         for b in benches:
             args, sx_args = bench_args(sub, b)
             pin = ["taskset", "-c", first_cpu] if sub in NO_THREAD_OPTION and sx_args is not args else []
@@ -204,14 +205,17 @@ def run(sub: str, bin_: Path, runs: int = 5, refresh: bool = False, match: str |
     worst = max(ratios) if ratios else None
     p = METRICS / "perf.json"
     allp = json.loads(p.read_text()) if p.exists() else {}
+    now = datetime.now().isoformat(timespec="minutes")
+    stamped = {k: {**v, "at": now, **prov} for k, v in results.items()}
     if match and sub in allp:
-        merged = {**allp[sub].get("benches", {}), **results}
+        merged = {**allp[sub].get("benches", {}), **stamped}
         merged_ratios = [r["ratio"] for r in merged.values() if "ratio" in r]
+        same_bin = prov.get("bin_sha256") and allp[sub].get("bin_sha256") == prov.get("bin_sha256")
+        top_prov = prov if same_bin else {}
         allp[sub] = {"ratio": max(merged_ratios) if merged_ratios else None, "benches": merged,
-                     "at": datetime.now().isoformat(timespec="minutes")}
+                     "at": now, **top_prov}
     else:
-        allp[sub] = {"ratio": worst, "benches": results,
-                     "at": datetime.now().isoformat(timespec="minutes")}
+        allp[sub] = {"ratio": worst, "benches": stamped, "at": now, **prov}
     p.write_text(json.dumps(allp, indent=1, sort_keys=True) + "\n")
     print(f"{sub}: worst ratio {worst}")
     if mismatched:

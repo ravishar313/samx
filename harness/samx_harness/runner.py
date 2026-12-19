@@ -143,10 +143,20 @@ def _normalize_idx_voffs(raw: bytes, is_csi: bool, ends: dict[int, int]) -> byte
     return bytes(buf)
 
 
-def _check_inline_index(bin_: Path, out_dir: Path, idx_name: str, expected: bytes, actual: bytes) -> bool:
+def _check_inline_index(
+    bin_: Path,
+    out_dir: Path,
+    idx_name: str,
+    expected: bytes,
+    actual: bytes,
+    cross_read: bool = False,
+) -> bool:
     """When libdeflate 1.27+ compresses a tiny output BAM/SAM.gz differently from 1.14, its
-    on-the-fly BAI/CSI carries shifted BGZF virtual offsets. Verify it matches `samx index`
-    run directly on the actual paired output file."""
+    on-the-fly BAI/CSI carries shifted BGZF virtual offsets. Verify it matches re-indexing the
+    actual paired output file (using reference `samtools index` when `cross_read=True`, or
+    `samx index` otherwise)."""
+    from . import reference
+
     ek, ak = _is_index(expected), _is_index(actual)
     if ek is None or ek != ak:
         return False
@@ -171,24 +181,29 @@ def _check_inline_index(bin_: Path, out_dir: Path, idx_name: str, expected: byte
     for target in candidates:
         if not _is_bgzf(target.read_bytes()):
             continue
-        with tempfile.TemporaryDirectory(dir=out_dir) as td:
-            reidx = Path(td) / f"re.{ek}"
-            flag = "-b" if ek == "bai" else "-c"
-            r = subprocess.run([str(bin_), "index", flag, str(target), str(reidx)], capture_output=True)
-            if r.returncode != 0 or not reidx.exists():
+        if cross_read:
+            re_bytes = reference.samtools_index_bytes(target, ek)
+            if re_bytes is None:
                 continue
-            re_bytes = reidx.read_bytes()
-            re_dec = re_bytes if ek == "bai" else _gunzip(re_bytes)
-            act_dec = actual if ek == "bai" else _gunzip(actual)
-            if re_dec is not None and re_dec == act_dec:
+        else:
+            with tempfile.TemporaryDirectory(dir=out_dir) as td:
+                reidx = Path(td) / f"re.{ek}"
+                flag = "-b" if ek == "bai" else "-c"
+                r = subprocess.run([str(bin_), "index", flag, str(target), str(reidx)], capture_output=True)
+                if r.returncode != 0 or not reidx.exists():
+                    continue
+                re_bytes = reidx.read_bytes()
+        re_dec = re_bytes if ek == "bai" else _gunzip(re_bytes)
+        act_dec = actual if ek == "bai" else _gunzip(actual)
+        if re_dec is not None and re_dec == act_dec:
+            return True
+        # Unthreaded SAM.gz --write-index omits end-of-block offset amending (matching htslib).
+        if target.name.endswith(".sam.gz") and re_dec is not None and act_dec is not None:
+            ends = _bgzf_block_ends(target.read_bytes())
+            norm_act = _normalize_idx_voffs(act_dec, ek == "csi", ends)
+            norm_re = _normalize_idx_voffs(re_dec, ek == "csi", ends)
+            if norm_act is not None and norm_act == norm_re:
                 return True
-            # Unthreaded SAM.gz --write-index omits end-of-block offset amending (matching htslib).
-            if target.name.endswith(".sam.gz") and re_dec is not None and act_dec is not None:
-                ends = _bgzf_block_ends(target.read_bytes())
-                norm_act = _normalize_idx_voffs(act_dec, ek == "csi", ends)
-                norm_re = _normalize_idx_voffs(re_dec, ek == "csi", ends)
-                if norm_act is not None and norm_act == norm_re:
-                    return True
     return False
 
 
@@ -258,14 +273,38 @@ def _cram_after_header_container(data: bytes) -> bytes | None:
     return data[end:] if end <= len(data) else None
 
 
-def _compare_cram(bin_: Path, out_dir: Path, exp_file: Path, actual_path: Path) -> bool:
+def _compare_cram(
+    bin_: Path,
+    out_dir: Path,
+    exp_file: Path,
+    actual_path: Path,
+    cross_read: bool = False,
+) -> bool:
     """When libdeflate 1.27+ compresses a CRAM header block differently from 1.14, compare
-    both files decoded through `samx view -h --no-PG` (using out_dir for relative UR paths),
-    or — when a test fixture intentionally lacks a reference — verify the decoded headers
-    match via `samx view -H --no-PG` and all bytes after container 0 are identical."""
+    both files decoded to SAM (using reference `samtools view -h --no-PG` when `cross_read=True`,
+    or `samx view -h --no-PG` otherwise), or — when a test fixture intentionally lacks a
+    reference — verify the decoded headers match and all bytes after container 0 are identical."""
+    if cross_read:
+        from . import reference
+
+        re_out = reference.samtools_decode_cram(exp_file, out_dir)
+        ra_out = reference.samtools_decode_cram(actual_path, out_dir)
+        if re_out is not None or ra_out is not None:
+            if re_out is None or ra_out is None:
+                return False
+            return _compare("sam", re_out, ra_out) is None
+        he_out = reference.samtools_header_cram(exp_file, out_dir)
+        ha_out = reference.samtools_header_cram(actual_path, out_dir)
+        if he_out is None or ha_out is None or he_out != ha_out:
+            return False
+        te = _cram_after_header_container(exp_file.read_bytes())
+        ta = _cram_after_header_container(actual_path.read_bytes())
+        return te is not None and ta is not None and te == ta
     re = subprocess.run([str(bin_), "view", "-h", "--no-PG", str(exp_file)], cwd=out_dir, capture_output=True)
     ra = subprocess.run([str(bin_), "view", "-h", "--no-PG", str(actual_path)], cwd=out_dir, capture_output=True)
-    if re.returncode == 0 and ra.returncode == 0:
+    if re.returncode == 0 or ra.returncode == 0:
+        if re.returncode != 0 or ra.returncode != 0:
+            return False
         return _compare("sam", re.stdout, ra.stdout) is None
     he = subprocess.run([str(bin_), "view", "-H", "--no-PG", str(exp_file)], cwd=out_dir, capture_output=True)
     ha = subprocess.run([str(bin_), "view", "-H", "--no-PG", str(actual_path)], cwd=out_dir, capture_output=True)
@@ -396,7 +435,7 @@ def run_suite(name: str, bin_: Path, only: set[str] | None = None,
                 for name, kind, data, path in checks:
                     exp_file = exp / name
                     if not exp_file.exists():
-                        if data:
+                        if data is not None and (name != "stdout" or len(data) > 0):
                             problems.append(f"{name}: samtools wrote nothing but samx did")
                         continue
                     if data is None:
@@ -422,11 +461,25 @@ def run_suite(name: str, bin_: Path, only: set[str] | None = None,
                     if diff and kind == "text" and os.environ.get("SAMX_CHECK_RAW_BGZF") != "1":
                         stdout_raw = Path(tmp) / c.id / "stdout"
                         if exp_data[:4] == b"CRAM" and data[:4] == b"CRAM" and path is not None:
-                            if _compare_cram(bin_, out_dir, exp_file, path):
+                            ok_cram = _compare_cram(bin_, out_dir, exp_file, path, cross_read=cross_read)
+                            if cross_read:
+                                cross = "pass" if ok_cram and cross != "fail" else "fail"
+                            if ok_cram:
                                 diff = None
-                        elif _check_inline_index(bin_, out_dir, name, exp_data, data):
+                        elif _check_inline_index(bin_, out_dir, name, exp_data, data, cross_read=cross_read):
+                            if cross_read and cross != "fail":
+                                cross = "pass"
                             diff = None
-                        elif stdout_raw.is_file() and _check_inline_index(bin_, stdout_raw.parent, "stdout.csi" if _is_index(data) == "csi" else "stdout.bai", exp_data, data):
+                        elif stdout_raw.is_file() and _check_inline_index(
+                            bin_,
+                            stdout_raw.parent,
+                            "stdout.csi" if _is_index(data) == "csi" else "stdout.bai",
+                            exp_data,
+                            data,
+                            cross_read=cross_read,
+                        ):
+                            if cross_read and cross != "fail":
+                                cross = "pass"
                             diff = None
                     if diff:
                         problems.append(f"{name}: {diff}")

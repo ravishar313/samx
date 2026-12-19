@@ -1,0 +1,1 @@
+{"htsget":{"format":"BAM","urls":[{"url":"https://example.org/a.bam","headers":{"Range":"bytes=0-99"}}]}}

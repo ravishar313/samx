@@ -13,13 +13,13 @@ All 40 `samtools` subcommands and flags work the same way: swap `samtools` for `
 `samtools` is foundational to modern genomics, but its 17-year-old C + POSIX codebase creates everyday friction:
 
 1. **Faster out of the box — without changing outputs.**
-   `samtools` runs single-threaded unless you remember `-@ N` on every command. `samx` automatically uses `min(4, cores)` threads when `-@` is omitted while keeping text and decompressed BGZF outputs **byte-for-byte identical** to single-threaded `samtools` (and raw compressed BGZF identical on large BAMs at levels 0, 1, and 6). Even at the exact same thread count, `samx 0.1.0` matched or beat `samtools 1.25` on **all 305 benchmarks** (median `0.78×` wall time, worst `0.994×`).
+   `samtools` runs single-threaded unless you remember `-@ N` on every command. `samx` automatically uses `min(4, cores)` threads when `-@` is omitted while keeping text and decompressed BGZF outputs **byte-for-byte identical** to single-threaded `samtools` (and raw compressed BGZF identical on large BAMs at levels 0, 1, and 6). Even at the exact same thread count, `samx 0.1.0` matched or beat `samtools 1.25` on **all 305 benchmarks** (median `0.78×` wall time, worst `0.995×`).
 2. **First-class native Windows, macOS, and static Linux HPC binaries.**
    `samtools`, `htslib`, and most of Bioconda do not build natively for Windows, forcing Windows users into WSL, Cygwin, or Docker. `samx` ships a single self-contained native `samx.exe` (zero DLLs), native Apple Silicon & Intel macOS builds, and a **static Linux `musl` binary** (`ldd`: statically linked) that runs on any HPC cluster node regardless of glibc or `libhts` versions — including built-in TLS for `https://`, `s3://`, `gs://`, and `htsget://`.
 3. **True drop-in `samtools 1.25` compatibility.**
-   `samx` implements all **40/40 subcommands** and **907/907 in-scope flags**, passes **8,768/8,768** automated parity cases against `samtools 1.25` on Linux and Windows 11 (8,767 on macOS), and supports `argv[0]` dispatch so `ln -s samx samtools` (or renaming `samx.exe` → `samtools.exe`) plugs straight into Snakemake, Nextflow / `nf-core`, and MultiQC.
+   `samx` implements all **40/40 subcommands** and **907/907 in-scope flags**, passes **8,768/8,768** automated parity cases against `samtools 1.25` on Linux and Windows 11 (8,484/8,484 across 80 recorded suites on macOS, where `mpileup` is excluded on 48 GB machines due to one ~62 GB case), and supports `argv[0]` dispatch so `ln -s samx samtools` (or renaming `samx.exe` → `samtools.exe`) plugs straight into Snakemake, Nextflow / `nf-core`, and MultiQC.
 4. **Memory-safe Rust core, heavily fuzzed.**
-   Built in Rust on top of [noodles](https://github.com/zaeleus/noodles) (with `libdeflate` 1.27 for BGZF compression) and hardened with **74+ hours** (`4,462 min`) of `libFuzzer` across **52 parser/codec/CLI targets** — returning clean errors where legacy C code can crash or hang on malformed inputs.
+   Built in Rust on top of [noodles](https://github.com/zaeleus/noodles) (with `libdeflate` 1.27 for BGZF compression) and hardened with **74+ hours** (`4,462 min`) of `libFuzzer` across **51** `0.1.0` parser/codec/CLI targets, plus **5** newly added targets covering remote JSON/htsget, SIMD BAQ, parallel SAM/SEQ+QUAL, and `reuse-blocks` (**56** targets total) — returning clean errors where legacy C code can crash or hang on malformed inputs.
 
 ---
 
@@ -75,7 +75,7 @@ copy samx.exe samtools.exe
 ```
 
 When invoked under the name `samtools` or `samtools.exe` (case-insensitive):
-- `--version` reports `samtools 1.25` on line 1 and `Using samx 0.2.0 (htslib 1.25 compatible)` on line 2, while `@PG` header lines still record `samx` for honest provenance.
+- `--version` reports `samtools 1.25` on line 1 and `Using samx 0.3.1 (htslib 1.25 compatible)` on line 2, while `@PG` header lines still record `samx` for honest provenance.
 - `--version-only` prints `1.25+htslib-1.25`, matching `nf-core`, Snakemake, and MultiQC version parsers.
 - `samx help <subcommand>` (including aliases `fillmd`, `flag`, and `bam2fq`) prints subcommand usage cleanly.
 - Unix `SIGPIPE` and `BrokenPipe` are handled cleanly so shell pipelines like `| head` or `| grep -q` exit quietly without panic noise.
@@ -86,7 +86,7 @@ When invoked under the name `samtools` or `samtools.exe` (case-insensitive):
 
 Benchmarked on the same machine against `samtools 1.25` across **305 workloads** spanning all 40 subcommands on real GIAB HG002 (`chr20`, 300× BAM) and 1000G NA12878 (CRAM) + GRCh38 data:
 
-- **Matched threads (`-@` equal on both):** `<= 1.0×` wall time on **305 / 305 benchmarks** (median **`0.78×`**, worst **`0.994×`**); median peak RSS **`0.96×`** `samtools`.
+- **Matched threads (`-@` equal on both):** `<= 1.0×` wall time on **305 / 305 benchmarks** (median **`0.78×`**, worst **`0.995×`**); median peak RSS **`0.96×`** `samtools`.
 - **Default settings (`min(4, cores)` threads where `samtools` defaults to 1):** **`2.4×`** median speedup across all 305 benchmarks (`0.42×` wall time) and **`2.9×`** median speedup on workloads taking `>= 2 s` (`0.34×` wall time), at **`1.18×`** median peak RSS.
 
 Representative workloads from [metrics/perf.json](metrics/perf.json) (default settings unless noted; all outputs verified against `samtools 1.25`):
@@ -142,9 +142,9 @@ Tested end-to-end on Linux by placing `ln -s samx samtools` on `PATH` with **zer
 
 - **Text outputs:** SAM, `stats`, `mpileup`, `fastq`, `depth`, `coverage`, `flagstat`, `idxstats`, and other text outputs match **byte for byte**, along with exit codes and normalized stderr messages.
 - **Binary & compressed outputs:** BAM, SAM.gz, FASTQ.gz, and FASTA.gz BGZF streams match **byte for byte after decompression** with or without `-@` (htslib's `0xff00` block layout and `libdeflate` 1.27.1; raw compressed bytes are also identical to `samtools 1.25` on large BAMs at levels 0, 1, and 6, while tiny blocks and `-l 9` compress slightly smaller than `libdeflate` 1.14). CRAM outputs match by decoded content and are cross-read back by `samtools 1.25`.
-- **Coverage:** **8,768 / 8,768** cases pass across all 81 suites on Linux (with bidirectional `--cross-read` and **907 / 907** in-scope flags covered) and Windows 11. macOS (Apple Silicon & Intel) passes 8,767 / 8,768 (one `mpileup` case needing ~62 GB RAM is omitted on 48 GB machines). On Windows, the large test tier (12 GB BAM, 15 GB CRAM, GRCh38), pipes between `samx` processes, >4 GB BAMs, >260-character paths, CRLF text inputs, and duplicate-marking pipelines also match `samtools`.
+- **Coverage:** **8,768 / 8,768** cases pass across all 81 suites on Linux (with `samtools 1.25` `--cross-read` recorded as passing on 42 suites in `metrics/results/linux.json` — 15 `_xread` suites plus 27 other BAM-producing suites, while `view` and `view_core` are `not-run` in that record — and **907 / 907** in-scope flags covered) and Windows 11. On macOS (Apple Silicon & Intel), **8,484 / 8,484** cases pass across the 80 recorded suites (`mpileup` is excluded from `metrics/results/macos.json` because one case requires ~62 GB RAM on 48 GB machines). On Windows, the large test tier (12 GB BAM, 15 GB CRAM, GRCh38), pipes between `samx` processes, >4 GB BAMs, >260-character paths, CRLF text inputs, and duplicate-marking pipelines also match `samtools`.
 
-The **14 deliberate differences** (`samx`'s own `@PG` line, clean errors where `samtools` crashes or hangs, etc.) are documented in [KNOWN_DIFFERENCES.md](KNOWN_DIFFERENCES.md).
+The **14 approved deliberate differences** (`samx`'s own `@PG` line, clean errors where `samtools` crashes or hangs, unknown-length remote EOF protection, etc.; `#9` retired) are documented in [KNOWN_DIFFERENCES.md](KNOWN_DIFFERENCES.md).
 
 ---
 
@@ -166,8 +166,9 @@ The **14 deliberate differences** (`samx`'s own `@PG` line, clean errors where `
 
 ## Current Limitations
 
-- **Remote I/O scope:** `http(s)://`, `s3://`, `gs://`, `htsget://`, indexed remote BAM/SAM.gz/CRAM/FASTA slicing, and remote CRAM `REF_PATH` downloads (MD5-verified into `REF_CACHE`) are supported. `ftp://` URLs and remote `@SQ UR:` downloads are not supported yet.
-- **`sort`:** minimiser clustering (`sort -M` / `-I` / `-K` / `-w` / `-H`) and references longer than `2^31 - 1` bp in `samx sort` are not yet supported.
+- **Remote I/O scope:** `http(s)://`, `s3://`, `gs://`, `htsget://` (including CLI region query translation), indexed remote BAM/SAM.gz/CRAM/FASTA slicing, and remote CRAM `REF_PATH` downloads (MD5-verified into `REF_CACHE`) are supported across alignment and reference commands. `ftp://` URLs and remote `@SQ UR:` downloads are not supported yet.
+- **64-bit coordinates (`> 2^31 - 1` bp):** plain SAM streaming (`view` SAM→SAM, `depth`) handles positions above `2^31 - 1`, while BAM/CRAM encoding, indexed queries, and `samx sort` remain limited to 32-bit coordinates (BAM's binary format is 32-bit by spec).
+- **`sort`:** minimiser clustering (`sort -M` / `-I` / `-K` / `-w` / `-H`) is not yet supported.
 - **Deliberate differences:** see [KNOWN_DIFFERENCES.md](KNOWN_DIFFERENCES.md) for all 14 approved differences from `samtools 1.25`.
 
 ---

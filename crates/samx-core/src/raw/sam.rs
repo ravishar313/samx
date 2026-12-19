@@ -459,6 +459,46 @@ pub fn format_aux1(aux: &[u8], s: usize, out: &mut Vec<u8>) -> Option<usize> {
     Some(p)
 }
 
+/// Fuzzing entry point for SIMD 4-bit SEQ / QUAL expansion parity against scalar (not public API).
+pub fn fuzz_seq_qual(data: &[u8]) {
+    if data.is_empty() {
+        return;
+    }
+    let len = (data.len() * 2).min(4096);
+    let len = if data[0] & 1 == 1 && len > 0 {
+        len - 1
+    } else {
+        len
+    };
+    let packed_len = len.div_ceil(2);
+    if data.len() < packed_len {
+        return;
+    }
+    let packed = &data[..packed_len];
+    let expected_seq: Vec<u8> = packed
+        .iter()
+        .flat_map(|&b| [NT16[usize::from(b >> 4)], NT16[usize::from(b & 15)]])
+        .take(len)
+        .collect();
+    let mut got_seq = vec![0u8; len];
+    expand_seq(packed, &mut got_seq);
+    assert_eq!(got_seq, expected_seq);
+
+    let qual = &data[..data.len().min(4096)];
+    let mut got_qual = Vec::new();
+    push_qual(qual, &mut got_qual);
+    if qual.first() == Some(&0xff) {
+        assert_eq!(got_qual, b"*");
+    } else {
+        assert!(
+            got_qual
+                .iter()
+                .copied()
+                .eq(qual.iter().map(|&q| q.wrapping_add(33)))
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

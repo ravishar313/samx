@@ -20,7 +20,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import perf
-from .paths import DATA, METRICS, REFERENCE_IMAGE, ROOT, scratch
+from .paths import DATA, METRICS, REFERENCE_IMAGE, ROOT, provenance, scratch
 
 FLAG_RATIO = 2.0
 FLAG_KB = 100 * 1024  # 100 MiB
@@ -128,6 +128,7 @@ def run(
     with tempfile.TemporaryDirectory(prefix="mem-", dir=scratch()) as tmp:
         frozen = Path(tmp) / "samx-under-test"
         shutil.copy2(bin_, frozen)
+        prov = provenance(frozen)
 
         for s in subs:
             benches = tomllib.loads((bench_dir / f"{s}.toml").read_text()).get("bench", [])
@@ -288,10 +289,15 @@ def run(
                 if baseline_dirty:
                     base_path.write_text(json.dumps(baseline, indent=1, sort_keys=True) + "\n")
 
+            now = datetime.now().isoformat(timespec="minutes")
+            stamped = {k: {**v, "at": now, **prov} for k, v in results.items()}
             if match and s in allm:
-                merged = {**allm[s].get("benches", {}), **results}
+                merged = {**allm[s].get("benches", {}), **stamped}
+                same_bin = prov.get("bin_sha256") and allm[s].get("bin_sha256") == prov.get("bin_sha256")
+                top_prov = prov if same_bin else {}
             else:
-                merged = results
+                merged = stamped
+                top_prov = prov
 
             ratios = [e["ratio"] for e in merged.values() if e.get("ratio") is not None]
             dflt_ratios = [
@@ -318,7 +324,8 @@ def run(
                 "max_samx_default_mb": max_dflt_mb,
                 "max_samtools_mb": max_st_mb,
                 "benches": merged,
-                "at": datetime.now().isoformat(timespec="minutes"),
+                "at": now,
+                **top_prov,
             }
             mem_path.write_text(json.dumps(allm, indent=1, sort_keys=True) + "\n")
 
