@@ -14,7 +14,7 @@ import json
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
-from .paths import METRICS
+from .paths import METRICS, provenance
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -23,10 +23,11 @@ def _load(p: Path) -> dict:
     return json.loads(p.read_text()) if p.exists() else {}
 
 
-def write_platform_results(platform: str, suites: list) -> Path:
+def write_platform_results(platform: str, suites: list, bin_: Path | None = None) -> Path:
     out = METRICS / "results" / f"{platform}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     prev = _load(out)
+    prov = provenance(bin_)
     for s in suites:
         prev[s.subcommand] = {
             "pass": s.passed,
@@ -37,6 +38,7 @@ def write_platform_results(platform: str, suites: list) -> Path:
             "cross_read": _cross(s),
             "stderr_differs": [r.id for r in s.results if r.stderr],
             "at": datetime.now(IST).isoformat(timespec="minutes"),
+            **prov,
         }
     out.write_text(json.dumps(prev, indent=1, sort_keys=True) + "\n")
     return out
@@ -105,7 +107,11 @@ def build() -> dict:
     # platform that cannot run yet. It shows as deferred (never green) until real results exist.
     gates = _load(METRICS / "gates.json")
     deferred = {p: (g.get("status", "deferred"), g.get("reason", "")) for p, g in gates.items()}
-    board: dict = {"subcommands": {}, "gates": {p: {"status": v, "reason": why} for p, (v, why) in deferred.items()}}
+    board: dict = {
+        "provenance": provenance(),
+        "subcommands": {},
+        "gates": {p: {"status": v, "reason": why} for p, (v, why) in deferred.items()},
+    }
     for s in subs:
         per = {p: r[s] for p, r in platforms.items() if s in r}
         best = max(per.values(), key=lambda r: (r["total"], r["at"]))

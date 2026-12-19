@@ -1854,6 +1854,85 @@ mod wide {
     }
 }
 
+/// Fuzzing entry point verifying SIMD `Baq::realn_batch` matches scalar `Baq::realn`
+/// bit-for-bit on arbitrary reads and references (not a stable public API).
+pub fn fuzz_simd_parity(data: &[u8]) {
+    if data.len() < 32 {
+        return;
+    }
+    const BASES: [u8; 5] = *b"ACGTN";
+    let mode = data[0];
+    let flag = match mode & 3 {
+        0 => BAQ_APPLY,
+        1 => BAQ_APPLY | BAQ_EXTEND,
+        2 => BAQ_APPLY | BAQ_REDO,
+        _ => 0,
+    };
+    let read_len = 8 + usize::from(data[1] % 96);
+    let n_reads = 1 + usize::from(data[2] % 10);
+    let ref_len = read_len + 64;
+    let mut rf = Vec::with_capacity(ref_len);
+    for i in 0..ref_len {
+        rf.push(BASES[usize::from(data[3 + (i % (data.len() - 3))]) % 5]);
+    }
+    let mut recs = Vec::with_capacity(n_reads);
+    for r in 0..n_reads {
+        let base_off = 3 + ((r * 17) % (data.len() - 3));
+        let pos = usize::from(data[base_off] % 32) as i32;
+        let len = if mode & 4 == 0 {
+            read_len
+        } else {
+            (read_len + (r % 5)).min(ref_len - pos as usize)
+        };
+        let mut d = Vec::with_capacity(32 + 2 + 4 + len.div_ceil(2) + len);
+        d.extend_from_slice(&0i32.to_le_bytes()); // tid
+        d.extend_from_slice(&pos.to_le_bytes());
+        d.extend_from_slice(&[2, 60, 0, 0]);
+        d.extend_from_slice(&1u16.to_le_bytes()); // n_cigar = 1
+        d.extend_from_slice(&0u16.to_le_bytes()); // flag
+        d.extend_from_slice(&(len as u32).to_le_bytes());
+        d.extend_from_slice(&(-1i32).to_le_bytes());
+        d.extend_from_slice(&(-1i32).to_le_bytes());
+        d.extend_from_slice(&0i32.to_le_bytes());
+        d.extend_from_slice(b"r\0");
+        d.extend_from_slice(&((len as u32) << 4).to_le_bytes()); // {len}M
+        let mut seq = Vec::with_capacity(len);
+        for i in 0..len {
+            let b = data[(base_off + i) % data.len()];
+            seq.push(if b & 7 == 0 {
+                BASES[usize::from(b >> 3) % 5]
+            } else {
+                rf[(pos as usize + i).min(rf.len() - 1)]
+            });
+        }
+        for pair in seq.chunks(2) {
+            let hi = SEQ_NT16_TABLE[usize::from(pair[0])];
+            let lo = pair.get(1).map_or(0, |&c| SEQ_NT16_TABLE[usize::from(c)]);
+            d.push((hi << 4) | lo);
+        }
+        for i in 0..len {
+            let q = data[(base_off + i + 7) % data.len()] % 45;
+            d.push(q);
+        }
+        let mut b = Bam::default();
+        if b.load(d).is_ok() {
+            recs.push(b);
+        }
+    }
+    let mut want = recs.clone();
+    let mut got = recs;
+    let (mut scalar, mut simd) = (Baq::default(), Baq::default());
+    let want_codes: Vec<i32> = want
+        .iter_mut()
+        .map(|b| scalar.realn(b, &rf, flag))
+        .collect();
+    simd.realn_batch(got.iter_mut().map(|b| (b, rf.as_slice())), flag);
+    assert_eq!(want_codes, simd.codes);
+    for (a, b) in want.iter().zip(&got) {
+        assert_eq!(a.data, b.data);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

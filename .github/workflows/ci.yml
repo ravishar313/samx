@@ -33,8 +33,14 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Offline build check (--no-default-features)
+        run: cargo check --workspace --no-default-features --locked
+
       - name: Test
         run: cargo test --workspace --locked
+
+      - name: Harness syntax check
+        run: python3 -m py_compile harness/samx_harness/*.py
 
       - name: Third-party notices check
         run: python3 scripts/third_party_notices.py --check

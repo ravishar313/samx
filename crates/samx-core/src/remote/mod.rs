@@ -795,5 +795,34 @@ impl Seek for RemoteReader {
     }
 }
 
+/// Fuzzing entry points for remote parsers (not a stable public API).
+#[cfg(feature = "remote")]
+pub mod fuzzing {
+    use super::{htsget, json, parse_content_range};
+
+    /// Fuzz the RFC 8259 JSON parser and HTTP `Content-Range` parser; must never panic.
+    pub fn fuzz_json(data: &[u8]) {
+        let Ok(s) = std::str::from_utf8(data) else {
+            return;
+        };
+        let _ = parse_content_range(s);
+        if let Ok(v) = json::parse(s) {
+            let _ = v.as_str();
+            let _ = v.as_u64();
+            let _ = v.as_arr();
+            let _ = v.get("htsget").and_then(|h| h.get("urls"));
+        }
+    }
+
+    /// Fuzz GA4GH htsget ticket JSON parsing and `data:` URI decoding; must never panic.
+    pub fn fuzz_htsget(data: &[u8]) {
+        let Ok(s) = std::str::from_utf8(data) else {
+            return;
+        };
+        let _ = htsget::parse_ticket(s);
+        let _ = htsget::decode_data_uri(s);
+    }
+}
+
 #[cfg(test)]
 mod tests;

@@ -20,7 +20,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import perf
-from .paths import DATA, METRICS, REFERENCE_IMAGE, ROOT, scratch
+from .paths import DATA, METRICS, REFERENCE_IMAGE, ROOT, provenance, scratch
 
 FLAG_RATIO = 2.0
 FLAG_KB = 100 * 1024  # 100 MiB
@@ -319,6 +319,7 @@ def run(
                 "max_samtools_mb": max_st_mb,
                 "benches": merged,
                 "at": datetime.now().isoformat(timespec="minutes"),
+                **provenance(bin_),
             }
             mem_path.write_text(json.dumps(allm, indent=1, sort_keys=True) + "\n")
 

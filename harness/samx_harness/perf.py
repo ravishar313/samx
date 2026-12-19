@@ -32,7 +32,7 @@ import tomllib
 from datetime import datetime
 from pathlib import Path
 
-from .paths import DATA, METRICS, REFERENCE_IMAGE, ROOT, scratch
+from .paths import DATA, METRICS, REFERENCE_IMAGE, ROOT, provenance, scratch
 
 LARGE = Path(os.environ.get("SAMX_LARGE_DIR", "/data/shared/samx-data/large"))
 
@@ -204,14 +204,15 @@ def run(sub: str, bin_: Path, runs: int = 5, refresh: bool = False, match: str |
     worst = max(ratios) if ratios else None
     p = METRICS / "perf.json"
     allp = json.loads(p.read_text()) if p.exists() else {}
+    prov = provenance(bin_)
     if match and sub in allp:
         merged = {**allp[sub].get("benches", {}), **results}
         merged_ratios = [r["ratio"] for r in merged.values() if "ratio" in r]
         allp[sub] = {"ratio": max(merged_ratios) if merged_ratios else None, "benches": merged,
-                     "at": datetime.now().isoformat(timespec="minutes")}
+                     "at": datetime.now().isoformat(timespec="minutes"), **prov}
     else:
         allp[sub] = {"ratio": worst, "benches": results,
-                     "at": datetime.now().isoformat(timespec="minutes")}
+                     "at": datetime.now().isoformat(timespec="minutes"), **prov}
     p.write_text(json.dumps(allp, indent=1, sort_keys=True) + "\n")
     print(f"{sub}: worst ratio {worst}")
     if mismatched:

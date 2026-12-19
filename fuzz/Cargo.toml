@@ -379,3 +379,38 @@ path = "fuzz_targets/indexed_query.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "remote_json"
+path = "fuzz_targets/remote_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "remote_htsget"
+path = "fuzz_targets/remote_htsget.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "baq_simd"
+path = "fuzz_targets/baq_simd.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "view_reuse"
+path = "fuzz_targets/view_reuse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "view_sam_par"
+path = "fuzz_targets/view_sam_par.rs"
+test = false
+doc = false
+bench = false
