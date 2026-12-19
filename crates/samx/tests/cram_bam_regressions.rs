@@ -473,6 +473,36 @@ fn issue_27_small_compat_fixes() {
             .status
             .success()
     );
+    assert!(
+        !samx_stdin(&["view", "-H", "-"], b"r1\t0\tchr1\t100\t60\t4M\t*\t0\t0")
+            .status
+            .success()
+    );
+    // Mapped headerless SAM and SEQ/QUAL mismatch headerless SAM must succeed under `-H`.
+    let mapped_nohdr = samx_stdin(
+        &["view", "-H", "--no-PG", "-"],
+        b"r1\t0\tchr1\t100\t60\t4M\t*\t0\t0\tACGT\tIIII\n",
+    );
+    assert!(
+        mapped_nohdr.status.success() && mapped_nohdr.stdout.is_empty(),
+        "mapped headerless -H: {mapped_nohdr:?}"
+    );
+    let mapped_no_nl = samx_stdin(
+        &["view", "-H", "--no-PG", "-"],
+        b"r1\t0\tchr1\t100\t60\t4M\t*\t0\t0\tACGT\tIIII",
+    );
+    assert!(
+        mapped_no_nl.status.success() && mapped_no_nl.stdout.is_empty(),
+        "mapped headerless no-newline -H: {mapped_no_nl:?}"
+    );
+    let mismatch_nohdr = samx_stdin(
+        &["view", "-H", "--no-PG", "-"],
+        b"r1\t0\tchr1\t100\t60\t4M\t*\t0\t0\tACGT\tI\n",
+    );
+    assert!(
+        mismatch_nohdr.status.success(),
+        "mismatch headerless -H: {mismatch_nohdr:?}"
+    );
 
     let long_seq = "A".repeat(70_000);
     let long_qual = "I".repeat(70_000);

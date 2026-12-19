@@ -725,31 +725,25 @@ fn run_inner(argv: &[String]) -> Result<u8, Exit> {
     let mut header = reader.read_header().map_err(|_| header_fail())?;
     if sam_input {
         strip_cr(&mut header).map_err(|_| header_fail())?;
-        // For `-H` on a headerless text stream (no records will be read below), read the
-        // complete first line and verify it parses as a SAM alignment record, matching
-        // htslib's `sam_hdr_read` without breaking long (>64 KiB) or piped headerless lines.
+        // For `-H` on a headerless text stream (no records will be read below), sniff the
+        // first line with htslib's `hts_detect_format2` SAM column pattern so mapped records,
+        // SEQ/QUAL mismatches, >64 KiB lines, and split pipe writes all pass while non-SAM
+        // text is rejected.
         if s.is_header_only && header.text().is_empty() {
+            const MAX_PEEK: usize = 64 * 1024;
             let valid = if let Some(body) = reader.sam_body() {
+                use std::io::{BufRead, Read};
                 let mut first_line = Vec::new();
-                match body.read_until(b'\n', &mut first_line) {
+                match body
+                    .take(MAX_PEEK as u64)
+                    .read_until(b'\n', &mut first_line)
+                {
                     Ok(0) | Err(_) => false,
                     Ok(_) => {
-                        if first_line.ends_with(b"\r\n") {
-                            first_line.truncate(first_line.len() - 2);
+                        if first_line.len() < MAX_PEEK && !first_line.ends_with(b"\n") {
                             first_line.push(b'\n');
-                        } else if first_line.ends_with(b"\r") {
-                            first_line.pop();
                         }
-                        if first_line == b"\n" || first_line.is_empty() {
-                            false
-                        } else {
-                            let mut rb = RecordBuf::default();
-                            noodles::sam::samx_log::muted(|| {
-                                noodles::sam::io::Reader::new(&first_line[..])
-                                    .read_record_buf(header.parsed(), &mut rb)
-                            })
-                            .is_ok_and(|n| n > 0)
-                        }
+                        crate::cmd::quickcheck::detect::looks_like_sam_record(&first_line)
                     }
                 }
             } else {

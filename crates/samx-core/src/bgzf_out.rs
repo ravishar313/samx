@@ -435,7 +435,7 @@ impl BgzfWriter {
         while (self.seq - *next_seq) as usize >= *max_in_flight {
             let Ok(d) = done.recv() else {
                 return Err(match failed {
-                    Some(e) => io::Error::new(e.kind(), e.to_string()),
+                    Some(e) => clone_io_error(e),
                     None => io::Error::other("BGZF compression threads stopped"),
                 });
             };
@@ -443,7 +443,7 @@ impl BgzfWriter {
             Self::flush_held(held, next_seq, sink, comp_pool, failed);
         }
         if let Some(e) = failed.as_ref() {
-            return Err(io::Error::new(e.kind(), e.to_string()));
+            return Err(clone_io_error(e));
         }
         let sent = jobs.as_ref().is_some_and(|j| j.send(job).is_ok());
         if !sent {
@@ -608,6 +608,13 @@ impl BgzfWriter {
     }
 }
 
+fn clone_io_error(e: &io::Error) -> io::Error {
+    match e.raw_os_error() {
+        Some(code) => io::Error::from_raw_os_error(code),
+        None => io::Error::new(e.kind(), e.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -660,11 +667,12 @@ mod tests {
 
     #[test]
     fn write_error_stays_sticky_through_finish() {
+        const FAKE_ERRNO: i32 = 28; // ENOSPC on Unix & Windows
         struct FailAfter(usize);
         impl Write for FailAfter {
             fn write(&mut self, b: &[u8]) -> io::Result<usize> {
                 if self.0 == 0 {
-                    return Err(io::Error::new(io::ErrorKind::WriteZero, "disk full"));
+                    return Err(io::Error::from_raw_os_error(FAKE_ERRNO));
                 }
                 let n = b.len().min(self.0);
                 self.0 -= n;
@@ -677,16 +685,25 @@ mod tests {
 
         let mut w = BgzfWriter::with_extra_threads(Box::new(FailAfter(32)), -1, 2);
         let chunk = vec![b'A'; BLOCK_SIZE];
-        let mut saw_err = false;
+        let mut saw_errno = None;
         for _ in 0..32 {
-            if w.write(&chunk).is_err() {
-                saw_err = true;
+            if let Err(e) = w.write(&chunk) {
+                saw_errno = e.raw_os_error();
             }
         }
-        assert!(saw_err, "expected write error during writes");
-        assert!(
-            w.finish().is_err(),
-            "finish() must stay Err after an earlier write error"
+        assert_eq!(
+            saw_errno,
+            Some(FAKE_ERRNO),
+            "write error must preserve raw_os_error"
+        );
+        let fin_err = w
+            .finish()
+            .err()
+            .expect("finish() must stay Err after an earlier write error");
+        assert_eq!(
+            fin_err.raw_os_error(),
+            Some(FAKE_ERRNO),
+            "finish() error must preserve raw_os_error"
         );
     }
 
