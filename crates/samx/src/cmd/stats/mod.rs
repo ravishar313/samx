@@ -336,7 +336,13 @@ fn main_stats(args: &[String]) -> Result<u8, Exit> {
         Err(_) => return Err(header_failed()),
     };
     let decode_md = crate::cmd::htsopts::decode_md(&in_opts);
+    let ignore_md5 = crate::cmd::htsopts::ignore_md5(&in_opts);
+    let name_prefix = crate::cmd::htsopts::name_prefix(&in_opts);
     reader.set_decode_md(decode_md);
+    reader.set_ignore_md5(ignore_md5);
+    if let Some(p) = name_prefix {
+        reader.set_raw_name_prefix(p.as_bytes());
+    }
     let header = match reader.read_header() {
         Ok(h) => h,
         Err(_) => return Err(header_failed()),
@@ -395,6 +401,10 @@ fn main_stats(args: &[String]) -> Result<u8, Exit> {
         ) {
             Ok(mut i) => {
                 i.set_decode_md(decode_md);
+                i.set_ignore_md5(ignore_md5);
+                if let Some(p) = name_prefix {
+                    i.set_raw_name_prefix(p.as_bytes());
+                }
                 i.set_filter(filter.clone());
                 i
             }

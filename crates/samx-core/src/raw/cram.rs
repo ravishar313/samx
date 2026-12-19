@@ -362,6 +362,8 @@ pub(crate) struct Threads<'a> {
     pub skip_tags: bool,
     /// Generate `MD`/`NM` (htslib `CRAM_OPT_DECODE_MD`).
     pub md_nm: bool,
+    /// Skip slice reference MD5 verification (htslib `CRAM_OPT_IGNORE_MD5`).
+    pub ignore_md5: bool,
     pub prefix: &'a [u8],
     pub workers: usize,
 }
@@ -385,12 +387,14 @@ where
     F: FnMut(&[u8]) -> io::Result<bool>,
 {
     let decode_repo = reader.reference_sequence_repository().clone();
+    let ignore_md5 = reader.ignore_md5();
     let t = Threads {
         header,
         decode_repo: &decode_repo,
         minimal,
         skip_tags,
         md_nm,
+        ignore_md5,
         prefix,
         workers,
     };
@@ -479,18 +483,20 @@ pub(crate) fn for_each_threaded_with_dyn<Q: Send>(
                             Ok(true)
                         };
                         if skip_tags {
-                            cram::io::reader::visit_container_without_tags(
+                            cram::io::reader::visit_container_without_tags_ignore_md5(
                                 t.header,
                                 &container,
                                 t.decode_repo,
+                                t.ignore_md5,
                                 &mut visit,
                             )
                         } else {
-                            cram::io::reader::visit_container_with(
+                            cram::io::reader::visit_container_with_ignore_md5(
                                 t.header,
                                 &container,
                                 t.decode_repo,
                                 t.minimal,
+                                t.ignore_md5,
                                 &mut visit,
                             )
                         }

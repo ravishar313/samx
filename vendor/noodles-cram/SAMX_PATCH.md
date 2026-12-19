@@ -250,3 +250,7 @@ upstream (zaeleus/noodles) needs Ravi's OK. Drop this vendor copy once fixed ups
 50. `d` (double) aux values from the noodles-sam patch: the (unused by samx) writer sizes and
     encodes them as 8 bytes; the reader still rejects a `d` tag type (htslib cannot write one to
     CRAM: "Unsupported SAM aux type 'd'").
+51. `src/io/reader.rs`, `builder.rs`, `records.rs`, `query.rs`, `container/slice.rs`: `Reader::set_ignore_md5`
+    and `visit_container_with_ignore_md5` / `visit_container_without_tags_ignore_md5` allow callers to
+    skip slice reference MD5 verification when `--input-fmt-option ignore_md5=1` (`CRAM_OPT_IGNORE_MD5`)
+    is set. Default remains `false` (strict MD5 verification).

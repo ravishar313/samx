@@ -214,6 +214,20 @@ impl Input {
         }
     }
 
+    /// Skip CRAM slice reference MD5 verification (`--input-fmt-option ignore_md5=1`).
+    pub fn set_ignore_md5(&mut self, on: bool) {
+        if let Inner::Other { reader, .. } = &mut self.inner {
+            reader.set_ignore_md5(on);
+        }
+    }
+
+    /// Override CRAM generated read-name prefix (`--input-fmt-option name_prefix=...`).
+    pub fn set_raw_name_prefix(&mut self, prefix: &[u8]) {
+        if let Inner::Other { reader, .. } = &mut self.inner {
+            reader.set_raw_name_prefix(prefix);
+        }
+    }
+
     /// The input is BAM, whose records are read without log lines (failures come back as
     /// errors), so reading ahead of processing does not move any message.
     pub fn is_bam(&self) -> bool {

@@ -127,6 +127,7 @@ impl<R: Read> RawBamReader<R> {
             });
         }
         // htslib takes the text's LN when the binary length field overflowed (>= 2^32).
+        apply_text_sq_lengths(&text, &mut refs);
         Ok((text, refs))
     }
 
@@ -379,7 +380,9 @@ pub fn query_chunks(
     end: u64,
 ) -> io::Result<Vec<(u64, u64)>> {
     const POS_MAX: u64 = i64::MAX as u64;
-    let max = 1u64 << (u32::from(index.min_shift()) + 3 * u32::from(index.depth()));
+    let shift =
+        u32::from(index.min_shift()).saturating_add(3u32.saturating_mul(u32::from(index.depth())));
+    let max = if shift >= 63 { POS_MAX } else { 1u64 << shift };
     if beg >= max {
         return Ok(Vec::new());
     }
@@ -518,5 +521,75 @@ impl RawBamQuery {
             }
         }
         Ok(false)
+    }
+}
+
+/// Restore `@SQ LN` values exceeding `u32::MAX` from the BAM text header (BAM spec §4.2: the
+/// binary 32-bit `l_ref` overflows/truncates and the text `@SQ` holds the true 64-bit length).
+fn apply_text_sq_lengths(text: &[u8], refs: &mut [RefSeq]) {
+    let mut large: std::collections::HashMap<&[u8], i64> = std::collections::HashMap::new();
+    for raw_line in text.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let Some(rest) = line.strip_prefix(b"@SQ\t") else {
+            continue;
+        };
+        let (mut sn, mut ln) = (None, None);
+        for field in rest.split(|&b| b == b'\t') {
+            if let Some(v) = field.strip_prefix(b"SN:") {
+                sn = Some(v);
+            } else if let Some(v) = field.strip_prefix(b"LN:")
+                && let Ok(s) = std::str::from_utf8(v)
+                && let Ok(n) = s.parse::<i64>()
+            {
+                ln = Some(n);
+            }
+        }
+        if let (Some(sn), Some(ln)) = (sn, ln)
+            && ln > i64::from(u32::MAX)
+        {
+            large.entry(sn).or_insert(ln);
+        }
+    }
+    if large.is_empty() {
+        return;
+    }
+    for r in refs {
+        if let Some(&ln) = large.get(r.name.as_slice()) {
+            r.len = ln;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restores_64bit_sq_length_from_bam_text_header() {
+        let text = b"@HD\tVN:1.6\n@SQ\tSN:chrSmall\tLN:1000\n@SQ\tSN:chrHuge\tLN:5000000000\n";
+        let mut refs = vec![
+            RefSeq {
+                name: b"chrSmall".to_vec(),
+                len: 1000,
+            },
+            RefSeq {
+                name: b"chrHuge".to_vec(),
+                len: 0,
+            },
+        ];
+        apply_text_sq_lengths(text, &mut refs);
+        assert_eq!(refs[0].len, 1000);
+        assert_eq!(refs[1].len, 5_000_000_000);
+    }
+
+    #[test]
+    fn query_chunks_guards_large_shift_without_panic() {
+        let csi = noodles::csi::Index::builder()
+            .set_min_shift(30)
+            .set_depth(15)
+            .build();
+        // min_shift + 3 * depth = 75 >= 64: must not shift-overflow panic.
+        let res = query_chunks(&csi, 0, 0, 100);
+        assert!(res.is_ok() || res.is_err());
     }
 }

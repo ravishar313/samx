@@ -304,8 +304,10 @@ impl Baq {
         let l_ref = rf.len() as i32;
         let l_query = query.len() as i32;
         self.state.clear();
+        self.state.try_reserve(query.len()).ok()?;
         self.state.resize(query.len(), 0);
         self.q.clear();
+        self.q.try_reserve(query.len()).ok()?;
         self.q.resize(query.len(), 0);
         if l_ref == 0 || l_query == 0 {
             return Some(0);
@@ -322,18 +324,22 @@ impl Baq {
         // inside its band and cell 1. Row 1 leaves its deletion cells unset.
         let f = &mut self.f;
         if f.len() < total {
+            f.try_reserve(total - f.len()).ok()?;
             f.resize(total, 0.0);
         }
         let b = &mut self.b;
         if b.len() < total {
+            b.try_reserve(total - b.len()).ok()?;
             b.resize(total, 0.0);
         }
         let s = &mut self.s;
         s.clear();
+        s.try_reserve(lq + 2).ok()?;
         s.resize(lq + 2, 0.0);
         let q2p = qual2prob();
         let qual = &mut self.qual;
         qual.clear();
+        qual.try_reserve(lq).ok()?;
         qual.extend(iqual[..lq].iter().map(|&x| q2p[x as usize]));
 
         // forward
@@ -1214,7 +1220,14 @@ mod wide {
             width: usize,
         ) {
             let shape = group[0].shape;
-            self.wide.begin(g, shape.l_ref, shape.lq, width);
+            if !self.wide.begin(g, shape.l_ref, shape.lq, width) {
+                for p in group.iter_mut() {
+                    let (tref, tseq) = p.seqs(arena);
+                    let code = self.hmm_post(p.b, flag, tref, tseq, &p.job);
+                    self.codes[p.code_at] = code;
+                }
+                return;
+            }
             for lane in 0..width {
                 // The spare lanes of a kernel that is not full repeat the last read.
                 let p = &group[lane.min(group.len() - 1)];
@@ -1271,22 +1284,48 @@ mod wide {
 
     impl Work {
         /// Size the buffers for `lanes` reads of `l_ref` reference and `lq` query bases.
-        pub(super) fn begin(&mut self, g: &Geom, l_ref: usize, lq: usize, lanes: usize) {
-            fn grow(v: &mut Vec<f64>, n: usize) {
+        /// Returns `false` if allocation fails (callers fall back to scalar BAQ).
+        pub(super) fn begin(&mut self, g: &Geom, l_ref: usize, lq: usize, lanes: usize) -> bool {
+            fn grow(v: &mut Vec<f64>, n: usize) -> bool {
                 if v.len() < n {
+                    if v.try_reserve(n - v.len()).is_err() {
+                        return false;
+                    }
                     v.resize(n, 0.0);
                 }
+                true
+            }
+            let Some(row) = g.i_dim.checked_mul(lanes) else {
+                return false;
+            };
+            let Some(f_len) = lq.checked_add(1).and_then(|x| x.checked_mul(row)) else {
+                return false;
+            };
+            let Some(b_len) = row.checked_mul(2) else {
+                return false;
+            };
+            let Some(s_len) = lq.checked_add(2).and_then(|x| x.checked_mul(lanes)) else {
+                return false;
+            };
+            let Some(rf_len) = l_ref.checked_mul(lanes) else {
+                return false;
+            };
+            let Some(q_len) = lq.checked_mul(3).and_then(|x| x.checked_mul(lanes)) else {
+                return false;
+            };
+            if !(grow(&mut self.f, f_len)
+                && grow(&mut self.b, b_len)
+                && grow(&mut self.s, s_len)
+                && grow(&mut self.rf, rf_len)
+                && grow(&mut self.qv, q_len)
+                && grow(&mut self.out, q_len))
+            {
+                return false;
             }
             (self.lanes, self.l_ref, self.lq) = (lanes, l_ref, lq);
-            let row = g.i_dim * lanes;
-            grow(&mut self.f, (lq + 1) * row);
-            grow(&mut self.b, 2 * row);
-            grow(&mut self.s, (lq + 2) * lanes);
-            grow(&mut self.rf, l_ref * lanes);
-            grow(&mut self.qv, 3 * lq * lanes);
-            grow(&mut self.out, 3 * lq * lanes);
             // s[0]
             self.s[..lanes].fill(1.0);
+            true
         }
 
         /// Put a read in lane `lane`: its reference window, query and qualities.

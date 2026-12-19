@@ -114,6 +114,14 @@ impl Source {
         self.reader.set_cram_skip_tags(a != CramAux::All);
     }
 
+    pub fn set_ignore_md5(&mut self, on: bool) {
+        self.reader.set_ignore_md5(on);
+    }
+
+    pub fn set_raw_name_prefix(&mut self, prefix: &[u8]) {
+        self.reader.set_raw_name_prefix(prefix);
+    }
+
     /// `--input-fmt-option filter=`: `sam_read1` drops the SAM/BAM/CRAM records it rejects
     /// (FASTA/FASTQ input is not filtered). A CRAM record is filtered as decoded with the
     /// required fields ([`Self::set_cram_aux`]: without `SAM_AUX` it has no tags, or only `RG`).

@@ -489,20 +489,48 @@ impl Stats {
     }
 
     /// `realloc_qual_buffers` for a new `max_qual`, keeping `nbases` cycles per row.
-    fn grow_quals(&mut self, new_max_qual: i32) {
+    fn grow_quals(&mut self, new_max_qual: i32) -> Result<(), Fatal> {
         let mq = new_max_qual + 2;
         if mq <= self.max_qual_alloc {
-            return;
+            return Ok(());
         }
         let n = self.nbases as usize;
+        let need = (mq as usize).checked_mul(n).ok_or_else(|| {
+            Fatal(format!(
+                "Could not realloc quality buffers: size overflow ({mq} * {n})\n"
+            ))
+        })?;
         for q in &mut self.quals {
-            q.resize(mq as usize * n, 0);
+            if need > q.len() && q.try_reserve(need - q.len()).is_err() {
+                fatal!(
+                    "Could not realloc quality buffers, out of memory ({} bytes)\n",
+                    need.saturating_mul(std::mem::size_of::<u64>())
+                );
+            }
+            q.resize(need, 0);
         }
         self.max_qual_alloc = mq;
+        Ok(())
     }
 
     /// `realloc_buffers(stats, seq_len)`
     fn realloc_buffers(&mut self, seq_len: i32, info: &Info) -> Result<(), Fatal> {
+        fn try_resize<T: Clone>(
+            v: &mut Vec<T>,
+            need: usize,
+            val: T,
+            seq_len: i32,
+        ) -> Result<(), Fatal> {
+            if need > v.len() && v.try_reserve(need - v.len()).is_err() {
+                fatal!(
+                    "Could not realloc buffers, out of memory for sequence length {} ({} bytes)\n",
+                    seq_len,
+                    need.saturating_mul(std::mem::size_of::<T>())
+                );
+            }
+            v.resize(need, val);
+            Ok(())
+        }
         let old = self.nbases as usize;
         let n64 = 2 * (1 + i64::from(seq_len) - i64::from(self.nbases)) + i64::from(self.nbases);
         if n64 > i64::from(i32::MAX) / 16 {
@@ -516,17 +544,40 @@ impl Stats {
         // quals: rows of `old` cycles become rows of `n`.
         for q in &mut self.quals {
             let rows = self.max_qual_alloc as usize;
-            let mut nq = vec![0u64; rows * n];
+            let total = rows.checked_mul(n).ok_or_else(|| {
+                Fatal(format!(
+                    "Could not realloc buffers, the sequence too long: {seq_len}\n"
+                ))
+            })?;
+            let mut nq = Vec::new();
+            if nq.try_reserve_exact(total).is_err() {
+                fatal!(
+                    "Could not realloc buffers, the sequence too long: {} ({})\n",
+                    seq_len,
+                    total.saturating_mul(std::mem::size_of::<u64>())
+                );
+            }
+            nq.resize(total, 0u64);
             for r in 0..rows {
                 nq[r * n..r * n + old].copy_from_slice(&q[r * old..r * old + old]);
             }
             *q = nq;
         }
         if let Some(m) = &mut self.mpc_buf {
-            m.resize(n * NQUALS, 0);
+            let need = n.checked_mul(NQUALS).ok_or_else(|| {
+                Fatal(format!(
+                    "Could not realloc buffers, the sequence too long: {seq_len}\n"
+                ))
+            })?;
+            try_resize(m, need, 0, seq_len)?;
         }
         for b in &mut self.bases {
-            b.resize(n * 16, 0);
+            let need = n.checked_mul(16).ok_or_else(|| {
+                Fatal(format!(
+                    "Could not realloc buffers, the sequence too long: {seq_len}\n"
+                ))
+            })?;
+            try_resize(b, need, 0, seq_len)?;
         }
         for v in [
             &mut self.read_lengths,
@@ -535,7 +586,7 @@ impl Stats {
             &mut self.insertions,
             &mut self.deletions,
         ] {
-            v.resize(n, 0);
+            try_resize(v, n, 0, seq_len)?;
         }
         for v in [
             &mut self.ins_cycles_1st,
@@ -543,29 +594,48 @@ impl Stats {
             &mut self.del_cycles_1st,
             &mut self.del_cycles_2nd,
         ] {
-            v.resize(n + 1, 0);
+            try_resize(v, n + 1, 0, seq_len)?;
         }
         self.nbases = n as i32;
         self.cov_rbuf.resize(i64::from(seq_len) * 5)?;
-        self.realloc_rseq_buffer(info);
+        self.realloc_rseq_buffer(info)?;
         Ok(())
     }
 
-    fn realloc_rseq_buffer(&mut self, info: &Info) {
+    fn realloc_rseq_buffer(&mut self, info: &Info) -> Result<(), Fatal> {
         let n = rseq_size(self.nbases, info.gcd_bin_size);
         if (self.rseq_buf.len() as i64) < i64::from(n) {
-            self.rseq_buf.resize(n as usize, 0);
+            let need = n as usize;
+            if self
+                .rseq_buf
+                .try_reserve(need - self.rseq_buf.len())
+                .is_err()
+            {
+                fatal!(
+                    "Could not realloc reference sequence buffer, out of memory ({need} bytes)\n"
+                );
+            }
+            self.rseq_buf.resize(need, 0);
         }
+        Ok(())
     }
 
     /// `realloc_gcd_buffer`: `hts_expand0` to hold `igcd + 1` bins.
-    fn realloc_gcd_buffer(&mut self, info: &Info) {
+    fn realloc_gcd_buffer(&mut self, info: &Info) -> Result<(), Fatal> {
         let need = self.igcd as usize + 1;
         if need > self.gcd.len() {
-            let m = need.next_power_of_two();
+            let m = need.checked_next_power_of_two().ok_or_else(|| {
+                Fatal("Could not realloc GC-depth buffer: size overflow\n".into())
+            })?;
+            if self.gcd.try_reserve(m - self.gcd.len()).is_err() {
+                fatal!(
+                    "Could not realloc GC-depth buffer, out of memory ({} bytes)\n",
+                    m.saturating_mul(std::mem::size_of::<GcDepth>())
+                );
+            }
             self.gcd.resize(m, GcDepth::default());
         }
-        self.realloc_rseq_buffer(info);
+        self.realloc_rseq_buffer(info)
     }
 
     /// `ngcd`
@@ -679,7 +749,12 @@ impl Stats {
     }
 
     /// `collect_orig_read_stats`; returns the GC count.
-    fn collect_orig_read_stats(&mut self, r: &Rec<'_>, info: &Info, aux: &AuxTags<'_>) -> u32 {
+    fn collect_orig_read_stats(
+        &mut self,
+        r: &Rec<'_>,
+        info: &Info,
+        aux: &AuxTags<'_>,
+    ) -> Result<u32, Fatal> {
         let seq_len = r.l_qseq;
         self.total_len += seq_len as u64;
         if r.flag & BAM_FQCFAIL != 0 {
@@ -729,7 +804,7 @@ impl Stats {
         if let Some(w) = which {
             let mx = r.quals.iter().copied().max().unwrap_or(0);
             if i32::from(mx) > self.max_qual {
-                self.grow_quals(i32::from(mx));
+                self.grow_quals(i32::from(mx))?;
                 self.max_qual = i32::from(mx);
             }
             let n = self.nbases as usize;
@@ -769,7 +844,7 @@ impl Stats {
                 }
             }
         }
-        gc_count
+        Ok(gc_count)
     }
 
     /// `count_indels`
@@ -1271,7 +1346,7 @@ impl Stats {
             if order == READ_ORDER_LAST {
                 self.read_lengths_2nd[rl] += 1;
             }
-            gc_count = self.collect_orig_read_stats(r, info, &aux);
+            gc_count = self.collect_orig_read_stats(r, info, &aux)?;
         }
         if r.flag & BAM_FUNMAP != 0 {
             return Ok(());
@@ -1397,7 +1472,7 @@ impl Stats {
             if inc_gcd {
                 self.igcd += 1;
                 if self.igcd as usize >= self.ngcd() {
-                    self.realloc_gcd_buffer(info);
+                    self.realloc_gcd_buffer(info)?;
                 }
                 if inc_ref != 0 {
                     self.read_ref_seq(r.tid, r.pos, inc_ref, info, fai)?;
@@ -1412,7 +1487,7 @@ impl Stats {
             self.gcd_pos = r.pos;
             self.igcd += 1;
             if self.igcd as usize >= self.ngcd() {
-                self.realloc_gcd_buffer(info);
+                self.realloc_gcd_buffer(info)?;
             }
         }
         let g = &mut self.gcd[self.igcd as usize];

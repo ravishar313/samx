@@ -1150,6 +1150,10 @@ fn main_bam2fq(command: &str, args: &[String]) -> u8 {
         }
     };
     src.set_cram_aux(o.cram_aux());
+    src.set_ignore_md5(o.ga.ignore_md5());
+    if let Some(p) = o.ga.name_prefix() {
+        src.set_raw_name_prefix(p.as_bytes());
+    }
 
     let cfg = OpenCfg {
         level: o.compression_level,

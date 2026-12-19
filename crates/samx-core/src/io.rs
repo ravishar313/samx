@@ -438,6 +438,8 @@ pub struct AlignmentReader {
     /// CRAM: generate `MD`/`NM` on decode (htslib `CRAM_OPT_DECODE_MD`; off with
     /// [`Self::set_decode_md`]).
     cram_md: bool,
+    /// CRAM: skip slice reference MD5 validation (htslib `CRAM_OPT_IGNORE_MD5`).
+    cram_ignore_md5: bool,
     /// The input held no bytes at all (htslib's format detection then fails, so
     /// `sam_hdr_read` does too).
     empty: bool,
@@ -541,6 +543,20 @@ impl AlignmentReader {
         self.cram_prefix = crate::raw::cram::name_prefix(path);
     }
 
+    /// Set a literal CRAM generated-read-name prefix (`--input-fmt-option name_prefix=...`),
+    /// truncated to fit `BAM_MAX_QNAME_LEN` as htslib does.
+    pub fn set_raw_name_prefix(&mut self, prefix: &[u8]) {
+        self.cram_prefix = prefix[..prefix.len().min(254 - 21)].to_vec();
+    }
+
+    /// Skip slice reference MD5 verification (`--input-fmt-option ignore_md5=1`).
+    pub fn set_ignore_md5(&mut self, on: bool) {
+        self.cram_ignore_md5 = on;
+        if let Inner::Cram(r) = &mut self.inner {
+            r.set_ignore_md5(on);
+        }
+    }
+
     /// [`Self::for_each_raw_cram`] decodes CRAM records without their tags where that is safe,
     /// as htslib does when `required_fields` lacks `SAM_AUX` (`samtools fastq`/`fasta` without
     /// tag options): records then carry no stored tags and no `MD`/`NM` (the read group from the
@@ -611,6 +627,7 @@ impl AlignmentReader {
             cram_skip_tags: false,
             eof_warning: true,
             cram_md: true,
+            cram_ignore_md5: false,
             filter: None,
             empty,
             sam_lines: 0,
@@ -644,6 +661,7 @@ impl AlignmentReader {
             cram_skip_tags: false,
             eof_warning: true,
             cram_md: true,
+            cram_ignore_md5: false,
             filter: None,
             empty: false,
             sam_lines: 0,
@@ -935,8 +953,12 @@ impl AlignmentReader {
                 Ok(more)
             };
             while r.read_container(&mut container)? != 0 {
-                if !noodles::cram::io::reader::visit_container_without_tags(
-                    header, &container, &repo, &mut visit,
+                if !noodles::cram::io::reader::visit_container_without_tags_ignore_md5(
+                    header,
+                    &container,
+                    &repo,
+                    self.cram_ignore_md5,
+                    &mut visit,
                 )? {
                     break;
                 }
