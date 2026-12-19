@@ -32,3 +32,5 @@ upstream (zaeleus/noodles) needs Ravi's OK. Drop this vendor copy once fixed ups
    passes `last` to `parse_value`).
 10. `samx_log` (samx's own module, htslib-style log lines): `muted` drops a thread's log lines
     while it runs, for a second parse of a line whose warnings were already written.
+11. `src/io/reader/record_buf/data/field/value/array.rs`: accept empty `B:` arrays written with
+    a trailing comma after the subtype (`B:c,`), matching htslib `sam_parse1` (#27).

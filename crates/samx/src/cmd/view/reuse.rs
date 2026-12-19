@@ -383,7 +383,6 @@ pub(super) fn try_run(
     }
 
     let threads = s.ga.threads().max(0) as usize;
-    let threads = if threads > 0 { threads.max(2) } else { 1 };
     let path = s.fn_out.as_deref();
     let name = path.unwrap_or("-");
     // `hts_open` opens the name before `##idx##`.
@@ -399,7 +398,11 @@ pub(super) fn try_run(
         }
         Exit(1)
     })?;
-    let mut w = BgzfWriter::new(out, spec.level.map_or(-1, |n| i32::from(n.min(9))), threads);
+    let mut w = BgzfWriter::with_extra_threads(
+        out,
+        spec.level.map_or(-1, |n| i32::from(n.min(9))),
+        threads,
+    );
     if !s.no_pg {
         header.add_pg(&samx_core::pg::command_line()).map_err(|_| {
             error("failed to add PG line to the header");

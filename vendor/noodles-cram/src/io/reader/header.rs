@@ -147,8 +147,9 @@ where
             })?;
             return Ok(container::Reader::new_text(&mut self.inner, len));
         }
-        let len = container::read_header(&mut self.inner, major < 3)?;
-        Ok(container::Reader::new(&mut self.inner, len))
+        let legacy = major < 3;
+        let len = container::read_header(&mut self.inner, legacy)?;
+        Ok(container::Reader::new_with(&mut self.inner, len, legacy))
     }
 }
 

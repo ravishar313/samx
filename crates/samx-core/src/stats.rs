@@ -194,21 +194,29 @@ enum Kind {
 }
 
 /// Read the first non-empty block of a BGZF stream. `Ok(None)` when the stream does not start
-/// with a BGZF block that holds `BAM\x01`; then `raw` holds the bytes consumed so far (to be
-/// chained in front of the rest).
+/// with a BGZF block that holds `BAM\x01`; then `raw` holds every byte consumed so far (to be
+/// chained in front of the rest), including partial reads before an error.
 fn sniff_bam(
     input: &mut Box<dyn BufRead + Send>,
     raw: &mut Vec<u8>,
 ) -> io::Result<Option<(u64, Vec<u8>)>> {
+    struct Tee<'a, R>(&'a mut R, &'a mut Vec<u8>);
+    impl<R: Read> Read for Tee<'_, R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.0.read(buf)?;
+            self.1.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+    }
+
     let mut decomp = Decompressor::new();
     let mut block = vec![0u8; MAX_BLOCK_SIZE];
     let mut pos = 0u64;
     loop {
-        let n = read_raw_block(input, pos, &mut block)?;
+        let n = read_raw_block(&mut Tee(input, raw), pos, &mut block)?;
         if n == 0 {
             return Ok(None);
         }
-        raw.extend_from_slice(&block[..n]);
         let mut out = vec![0u8; MAX_BLOCK_SIZE];
         let len = inflate_block(&mut decomp, &block[..n], &mut out, pos)?;
         pos += n as u64;
@@ -389,11 +397,28 @@ impl StatReader {
             reference,
             ..Default::default()
         };
-        let reader = AlignmentReader::from_reader(input, &opts).map_err(OpenError::Open)?;
+        let reader = AlignmentReader::from_reader(input, &opts).map_err(|e| {
+            if crate::index::bgzf::BgzfError::of(&e).is_some()
+                || matches!(
+                    e.kind(),
+                    io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
+                )
+            {
+                if crate::index::bgzf::BgzfError::of(&e).is_some() {
+                    eprintln!("{e}");
+                }
+                OpenError::Header
+            } else {
+                OpenError::Open(e)
+            }
+        })?;
         Self::finish_other(reader, filter)
     }
 
     fn finish_other(mut reader: AlignmentReader, filter: Option<&str>) -> Result<Self, OpenError> {
+        if reader.is_empty_input() {
+            return Err(OpenError::Header);
+        }
         let header = reader.read_header().map_err(|_| OpenError::Header)?;
         // The reader applies it to whatever decodes full records.
         let filter = filter.map(|expr| RecordFilter::new(expr, &header));

@@ -300,6 +300,9 @@ fn write_failed(un: bool) -> impl FnOnce(std::io::Error) -> std::io::Error {
 
 struct Ctx<'a> {
     s: &'a Settings,
+    /// Unpruned input header, used for decoding CRAM/SAM records and reading indexes.
+    in_header: &'a Header,
+    /// Output header (after `-r`/`-R` `@RG` pruning, `-G`, `@CO`, `@PG`).
     header: &'a Header,
     /// Reference names by id, for raw records.
     names: Vec<&'a [u8]>,
@@ -564,10 +567,50 @@ fn run_inner(argv: &[String]) -> Result<u8, Exit> {
         (None, Vec::new())
     };
 
-    let ropts = ReaderOptions {
+    let total_threads = s.ga.threads().max(0) as usize;
+    let main_spec = s.out_spec(s.fn_out.as_deref());
+    let spec_compresses = |spec: OutSpec| {
+        matches!(spec.kind, OutKind::Cram)
+            || (matches!(
+                spec.kind,
+                OutKind::Bam | OutKind::SamGz | OutKind::Fastx(_, true)
+            ) && spec.level != Some(0))
+    };
+    let out_compresses = !s.is_count && !s.is_header_only && spec_compresses(main_spec);
+    let un_compresses = !s.is_count
+        && !s.is_header_only
+        && s.fn_un_out
+            .as_deref()
+            .is_some_and(|u| spec_compresses(s.out_spec(Some(u))));
+    // Budget `-@ N` across input + output stages so total extra threads never exceed `N`.
+    // BGZF inflate is much faster than deflate, so for N < 4 (including the default of 3)
+    // keep inflate on the main thread and give all N workers to compression.
+    let initial_in_threads = if s.is_header_only || total_threads == 0 {
+        0
+    } else if out_compresses || un_compresses {
+        if total_threads < 4 {
+            0
+        } else {
+            (total_threads / 4).max(1)
+        }
+    } else if !s.is_count
+        && main_spec.kind == OutKind::Sam
+        && s.fn_un_out.is_none()
+        && total_threads >= 2
+    {
+        if total_threads == 2 {
+            0
+        } else {
+            (total_threads / 3).max(1)
+        }
+    } else {
+        total_threads
+    };
+
+    let mut ropts = ReaderOptions {
         reference: s.ga.reference.as_ref().map(PathBuf::from),
         fai_list: s.fn_fai.as_ref().map(PathBuf::from),
-        threads: s.ga.threads().max(0) as usize,
+        threads: initial_in_threads,
         minimal: count_needs_core_fields_only(&s),
         shared_reference: false,
     };
@@ -601,6 +644,73 @@ fn run_inner(argv: &[String]) -> Result<u8, Exit> {
     }
     reader.set_decode_md(super::htsopts::decode_md(&s.ga.in_opts));
     reader.set_hts_thread_pool(s.ga.threads_given && s.ga.nthreads > 0);
+    let (w_threads, un_w_threads, sam_par_threads) = if s.is_header_only || total_threads == 0 {
+        (0, 0, 0)
+    } else if out_compresses || un_compresses {
+        let r_threads = match reader.format() {
+            Format::Bam => initial_in_threads,
+            Format::SamGz => {
+                // BgzfReader already holds `initial_in_threads`; avoid spawning a second
+                // SAM-parsing pool on top of it.
+                reader.set_threads(0);
+                ropts.threads = 0;
+                initial_in_threads
+            }
+            Format::Cram => {
+                let r = if total_threads <= 1 {
+                    0
+                } else if main_spec.kind == OutKind::Cram {
+                    (total_threads / 3).max(1)
+                } else {
+                    total_threads / 2
+                };
+                reader.set_threads(r);
+                ropts.threads = r;
+                r
+            }
+            Format::Sam => {
+                // `for_each_sam` needs >1 thread to parallelize; only split off SAM parsing
+                // workers when enough budget remains for compression.
+                let r = if total_threads >= 6 {
+                    (total_threads / 4).max(2)
+                } else {
+                    0
+                };
+                reader.set_threads(r);
+                ropts.threads = r;
+                r
+            }
+            Format::Fastq | Format::Fasta => {
+                reader.set_threads(0);
+                ropts.threads = 0;
+                0
+            }
+        };
+        let rem = total_threads.saturating_sub(r_threads);
+        match (out_compresses, un_compresses) {
+            (true, true) => {
+                let un_w = rem / 2;
+                (rem - un_w, un_w, 0)
+            }
+            (true, false) => (rem, 0, 0),
+            (false, true) => (0, rem, 0),
+            (false, false) => (0, 0, 0),
+        }
+    } else {
+        match reader.format() {
+            Format::Bam => (0, 0, total_threads.saturating_sub(initial_in_threads)),
+            Format::SamGz => {
+                reader.set_threads(0);
+                ropts.threads = 0;
+                (0, 0, 0)
+            }
+            Format::Cram | Format::Sam | Format::Fastq | Format::Fasta => {
+                reader.set_threads(total_threads);
+                ropts.threads = total_threads;
+                (0, 0, 0)
+            }
+        }
+    };
     let sam_input = matches!(reader.format(), Format::Sam | Format::SamGz);
     let header_fail = || {
         eprintln!(
@@ -615,7 +725,38 @@ fn run_inner(argv: &[String]) -> Result<u8, Exit> {
     let mut header = reader.read_header().map_err(|_| header_fail())?;
     if sam_input {
         strip_cr(&mut header).map_err(|_| header_fail())?;
+        // For `-H` on a headerless text stream (no records will be read below), sniff the
+        // first line with htslib's `hts_detect_format2` SAM column pattern so mapped records,
+        // SEQ/QUAL mismatches, >64 KiB lines, and split pipe writes all pass while non-SAM
+        // text is rejected.
+        if s.is_header_only && header.text().is_empty() {
+            const MAX_PEEK: usize = 64 * 1024;
+            let valid = if let Some(body) = reader.sam_body() {
+                use std::io::{BufRead, Read};
+                let mut first_line = Vec::new();
+                match body
+                    .take(MAX_PEEK as u64)
+                    .read_until(b'\n', &mut first_line)
+                {
+                    Ok(0) | Err(_) => false,
+                    Ok(_) => {
+                        if first_line.len() < MAX_PEEK && !first_line.ends_with(b"\n") {
+                            first_line.push(b'\n');
+                        }
+                        crate::cmd::quickcheck::detect::looks_like_sam_record(&first_line)
+                    }
+                }
+            } else {
+                false
+            };
+            if !valid {
+                return Err(header_fail());
+            }
+        }
     }
+    // Keep the unpruned input header for decoding (CRAM records index `@RG` lines by
+    // position in the input header, so `-r`/`-R` must prune only the output header).
+    let in_header = header.clone();
 
     // -r / -R: keep only the listed @RG lines.
     if let Some(rg) = &s.rghash {
@@ -685,7 +826,7 @@ fn run_inner(argv: &[String]) -> Result<u8, Exit> {
         {
             eprintln!("[view] Warning option -u ignored due to filename suffix");
         }
-        let mut w = make_writer(s.fn_out.as_deref(), spec, s.ga.threads(), &s)?;
+        let mut w = make_writer(s.fn_out.as_deref(), spec, w_threads as i32, &s)?;
         fastq_out_opts(&mut w, &s, s.fn_out.as_deref())?;
         if !s.no_pg {
             header.add_pg(&samx_core::pg::command_line()).map_err(|_| {
@@ -719,7 +860,7 @@ fn run_inner(argv: &[String]) -> Result<u8, Exit> {
         out = Some(w);
         if let Some(un) = s.fn_un_out.clone() {
             let uspec = s.out_spec(Some(&un));
-            let mut w = make_writer(Some(&un), uspec, s.ga.threads(), &s)?;
+            let mut w = make_writer(Some(&un), uspec, un_w_threads as i32, &s)?;
             fastq_out_opts(&mut w, &s, Some(&un))?;
             if uspec.header {
                 w.write_header(&header).map_err(|_| Exit(1))?;
@@ -758,12 +899,14 @@ fn run_inner(argv: &[String]) -> Result<u8, Exit> {
         let r = run_records(
             &s,
             &mut reader,
+            &in_header,
             &header,
             sam_input,
             unmap,
             idx_file,
             &regions,
             &ropts,
+            sam_par_threads,
             out.take(),
             un_out.take(),
         );
@@ -869,12 +1012,14 @@ type RunOut = (u64, u64, Option<AlignmentWriter>, Option<AlignmentWriter>);
 fn run_records(
     s: &Settings,
     reader: &mut AlignmentReader,
+    in_header: &Header,
     header: &Header,
     sam_input: bool,
     unmap: bool,
     idx_file: Option<String>,
     regions: &[String],
     ropts: &ReaderOptions,
+    sam_par_threads: usize,
     out: Option<AlignmentWriter>,
     un_out: Option<AlignmentWriter>,
 ) -> Result<RunOut, Exit> {
@@ -889,7 +1034,8 @@ fn run_records(
     let need_index = idx_file.is_some() || !regions.is_empty() || s.multi_region;
     let mut indexed = None;
     if need_index {
-        match IndexedReader::open_with_header(&s.fn_in, idx_file.as_deref(), ropts, Some(header)) {
+        match IndexedReader::open_with_header(&s.fn_in, idx_file.as_deref(), ropts, Some(in_header))
+        {
             Ok(mut ir) => {
                 ir.set_decode_md(super::htsopts::decode_md(&s.ga.in_opts));
                 ir.set_filter(in_filter.clone());
@@ -908,13 +1054,14 @@ fn run_records(
 
     let filters = Filters {
         s,
-        libraries: filter::read_group_libraries(header),
+        libraries: filter::read_group_libraries(in_header),
         bed_post_filter: s.multi_region && !s.fetch_pairs && s.bed.is_some() && !regions.is_empty(),
     };
     let raw = raw_path(s, reader.format(), unmap);
-    let n_targets = header.parsed().reference_sequences().len() as i32;
+    let n_targets = in_header.parsed().reference_sequences().len() as i32;
     let mut ctx = Ctx {
         s,
+        in_header,
         header,
         names: samx_core::raw::ref_names(header),
         filters,
@@ -1030,7 +1177,7 @@ fn run_records(
     } else if s.multi_region {
         let mut list: Vec<Region> = Vec::new();
         for r in regions {
-            match region::parse(r, header) {
+            match region::parse(r, in_header) {
                 Ok(x) => list.push(x),
                 Err(_) => eprintln!(
                     "[main_samview] region \"{r}\" specifies an invalid region or unknown reference. Continue anyway."
@@ -1061,13 +1208,13 @@ fn run_records(
         let ir = indexed.as_mut().expect("index opened for -M");
         let done = raw
             && ir
-                .query_multi_raw(header, &list, |rec| {
+                .query_multi_raw(in_header, &list, |rec| {
                     ctx.process_raw(rec)?;
                     Ok(true)
                 })
                 .map_err(|e| region_fail(e, ctx.last_tid))?;
         if !done {
-            ir.query_multi(header, &list, |rec| {
+            ir.query_multi(in_header, &list, |rec| {
                 ctx.process(rec)?;
                 Ok(true)
             })
@@ -1075,12 +1222,12 @@ fn run_records(
         }
     } else if sequential
         && raw
-        && ropts.threads > 1
+        && sam_par_threads > 1
         && reader.bam_stream().is_some()
         && in_filter.is_none()
         && sam_par::eligible(&mut ctx)
     {
-        sam_par::run(reader, &mut ctx, n_targets, ropts.threads).map_err(fail)?;
+        sam_par::run(reader, &mut ctx, n_targets, sam_par_threads).map_err(fail)?;
     } else if sequential && raw && reader.bam_stream().is_some() {
         let mut rec = Vec::new();
         while let Some(more) = reader.next_raw_bam(n_targets, &mut rec)
@@ -1097,7 +1244,7 @@ fn run_records(
         && raw
         && reader.format() == Format::Cram
         && reader
-            .for_each_raw_cram(header.parsed(), |rec| {
+            .for_each_raw_cram(in_header.parsed(), |rec| {
                 ctx.process_raw(rec)?;
                 Ok(true)
             })
@@ -1108,7 +1255,7 @@ fn run_records(
         // SAM lines `samfast` takes stay raw; the rest (and other formats) are `RecordBuf`s.
         let fast = raw_options(s, unmap)
             && reader
-                .for_each_sam(header.parsed(), |rec| {
+                .for_each_sam(in_header.parsed(), |rec| {
                     match rec {
                         SamRecord::Raw(r) => ctx.process_raw(r)?,
                         SamRecord::Buf(b) => ctx.process(b)?,
@@ -1117,7 +1264,7 @@ fn run_records(
                 })
                 .map_err(fail)?;
         if !fast {
-            let parsed = header.parsed().clone();
+            let parsed = in_header.parsed().clone();
             reader
                 .for_each_record(&parsed, |rec| {
                     ctx.process(rec)?;
@@ -1130,7 +1277,7 @@ fn run_records(
             unreachable!("index opened for regions")
         };
         for r in regions {
-            match region::parse(r, header) {
+            match region::parse(r, in_header) {
                 // `*` on an index with no placed or unplaced reads: `sam_itr_querys` is NULL.
                 Ok(Region::Unmapped) if ir.unmapped_query_fails() => eprintln!(
                     "[main_samview] region \"{r}\" specifies an invalid region or unknown reference. Continue anyway."
@@ -1143,13 +1290,13 @@ fn run_records(
                     ctx.last_tid = 0;
                     let done = raw
                         && ir
-                            .query_raw(header, &reg, |rec| {
+                            .query_raw(in_header, &reg, |rec| {
                                 ctx.process_raw(rec)?;
                                 Ok(true)
                             })
                             .map_err(|e| region_fail(e, ctx.last_tid))?;
                     if !done {
-                        ir.query(header, &reg, |rec| {
+                        ir.query(in_header, &reg, |rec| {
                             ctx.process(rec)?;
                             Ok(true)
                         })

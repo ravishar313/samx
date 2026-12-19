@@ -250,3 +250,16 @@ upstream (zaeleus/noodles) needs Ravi's OK. Drop this vendor copy once fixed ups
 50. `d` (double) aux values from the noodles-sam patch: the (unused by samx) writer sizes and
     encodes them as 8 bytes; the reader still rejects a `d` tag type (htslib cannot write one to
     CRAM: "Unsupported SAM aux type 'd'").
+51. `src/io/reader/query.rs`: deduplicate `.crai` container offsets (`seen_offsets`) in `Query`
+    (`for_each_record` and `read_next_container`) so multi-slice containers with multiple `.crai`
+    entries are decoded once instead of emitting every record once per slice (#18).
+52. `src/io/reader/header.rs`, `src/io/reader/header/container.rs`,
+    `src/io/reader/header/container/block.rs`, `src/io/reader/container.rs`,
+    `src/io/reader/container/header.rs`: verify the CRAM 3.x header container block CRC32 (and
+    gzip trailer via `codecs::gzip::decode`) instead of skipping it; read and validate the EOF
+    container body (length and compression header block CRC32) so truncated or damaged EOF
+    containers are rejected (#20).
+53. `src/codecs/gzip.rs`: read past `dst` in the `flate2::bufread::GzDecoder` fallback so flate2
+    verifies the gzip CRC32 + ISIZE trailer and rejects corrupt or overlong deflate streams (#21).
+54. `src/io/reader/records.rs`, `src/io/reader.rs`: export `visit_container_core` so callers can
+    decode CRAM containers with core-only fields across worker threads (#24).

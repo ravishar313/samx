@@ -15,16 +15,19 @@ pub struct Reader<R> {
     inner: Take<R>,
     // samx patch: CRAM 1.x: the "container" is the header text itself.
     text: bool,
+    // samx patch: CRAM 2.x framing (no block CRC32).
+    legacy: bool,
 }
 
 impl<R> Reader<R>
 where
     R: Read,
 {
-    pub(super) fn new(inner: R, len: u64) -> Self {
+    pub(super) fn new_with(inner: R, len: u64, legacy: bool) -> Self {
         Self {
             inner: inner.take(len),
             text: false,
+            legacy,
         }
     }
 
@@ -32,6 +35,7 @@ where
         Self {
             inner: inner.take(len),
             text: true,
+            legacy: true,
         }
     }
 
@@ -73,7 +77,7 @@ where
             return Ok(sam_header::Reader::new(reader, len));
         }
 
-        let mut reader = read_block(&mut self.inner)?;
+        let mut reader = read_block(&mut self.inner, self.legacy)?;
 
         let len = read_i32_le(&mut reader).and_then(|n| {
             u64::try_from(n).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))

@@ -902,7 +902,11 @@ pub fn garbage_text_input(path: &str) -> bool {
     } else {
         raw
     };
-    if data.is_empty() || data.starts_with(b"BAM\x01") || data.starts_with(b"CRAM") {
+    if data.is_empty()
+        || data.starts_with(b"BAM\x01")
+        || data.starts_with(b"CRAM")
+        || samx_core::fastq::detect(&data).is_some()
+    {
         return false;
     }
     // Binary content is another failure (not a text first line).

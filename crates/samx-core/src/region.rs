@@ -1530,6 +1530,7 @@ fn cram_spans_raw_threaded(
     let mut group: Option<CramGroup> = None;
     let mut next_span = 0;
     let mut k = 0;
+    let mut seen_offsets = std::collections::HashSet::new();
     let mut next = |c: &mut cram::io::reader::Container| -> io::Result<Option<CramGroup>> {
         loop {
             let g = match group {
@@ -1561,12 +1562,16 @@ fn cram_spans_raw_threaded(
                     };
                     group = Some(g);
                     k = 0;
+                    seen_offsets.clear();
                     g
                 }
             };
             while let Some(index_record) = index.get(k) {
                 k += 1;
                 if !cram::io::reader::index_record_intersects(index_record, g.tid, g.interval) {
+                    continue;
+                }
+                if !seen_offsets.insert(index_record.offset()) {
                     continue;
                 }
                 reader.seek(io::SeekFrom::Start(index_record.offset()))?;

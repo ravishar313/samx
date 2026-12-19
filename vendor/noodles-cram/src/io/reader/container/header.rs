@@ -16,7 +16,22 @@ const EOF_CRC32: u32 = 0x4f_d9_bd_05;
 
 /// samx patch: `legacy` is CRAM 2.x (no CRC32, an ITF8 record counter, an 11-byte EOF
 /// container).
+#[cfg(test)]
 pub(super) fn read_header<R>(reader: &mut R, header: &mut Header, legacy: bool) -> io::Result<usize>
+where
+    R: Read,
+{
+    let (len, eof) = read_header_with_eof(reader, header, legacy)?;
+    Ok(if eof { 0 } else { len })
+}
+
+/// samx patch: returns `(container_body_len, is_eof)` so the caller can still read and validate
+/// the EOF container body (length and block CRC32).
+pub(super) fn read_header_with_eof<R>(
+    reader: &mut R,
+    header: &mut Header,
+    legacy: bool,
+) -> io::Result<(usize, bool)>
 where
     R: Read,
 {
@@ -28,7 +43,7 @@ fn read_header_inner<R>(
     reader: &mut CrcReader<R>,
     header: &mut Header,
     legacy: bool,
-) -> io::Result<usize>
+) -> io::Result<(usize, bool)>
 where
     R: Read,
 {
@@ -65,7 +80,7 @@ where
             && reference_sequence_id == EOF_REFERENCE_SEQUENCE_ID
             && alignment_start == EOF_ALIGNMENT_START
             && header.block_count == EOF_BLOCK_COUNT;
-        return Ok(if eof { 0 } else { len });
+        return Ok((len, eof));
     }
 
     let expected_crc32 = read_u32_le(reader.get_mut())?;
@@ -79,17 +94,14 @@ where
         ));
     }
 
-    if is_eof(
+    let eof = is_eof(
         len,
         reference_sequence_id,
         alignment_start,
         header.block_count,
         actual_crc32,
-    ) {
-        Ok(0)
-    } else {
-        Ok(len)
-    }
+    );
+    Ok((len, eof))
 }
 
 fn read_landmarks<R>(reader: &mut R, landmarks: &mut Vec<usize>) -> io::Result<()>

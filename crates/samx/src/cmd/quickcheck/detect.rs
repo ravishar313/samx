@@ -283,6 +283,16 @@ fn colmatch(cols: &[u8], pattern: &[u8]) -> usize {
     cols.len()
 }
 
+/// Whether the first line of a headerless text stream (possibly truncated at the peek cap)
+/// matches htslib's `hts_detect_format2` SAM column pattern (`ZiZiiCZiiZZ` + optional tags).
+pub(crate) fn looks_like_sam_record(line: &[u8]) -> bool {
+    let Some((cols, complete)) = parse_tabbed_text(line) else {
+        return false;
+    };
+    !cols.is_empty()
+        && colmatch(&cols, b"ZiZiiCZiiZZOOOOOOOOOOOOOOOOOOOO+") >= 9 + 2 * usize::from(complete)
+}
+
 /// `cmp_nonblank(key, u) == 0`
 fn nonblank_prefix(key: &[u8], u: &[u8]) -> bool {
     let mut i = 0;

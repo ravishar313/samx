@@ -589,11 +589,15 @@ pub(crate) fn run(p: Params<'_>, sink: &mut dyn Sink) -> io::Result<()> {
         cr.discard_to_end()?;
     }
     let mut entries = p.region.map(|(s, idx)| (s, idx.iter()));
+    let mut seen_offsets = std::collections::HashSet::new();
     // The next container to decode (`None` at the end).
     let mut next_container = || -> io::Result<Option<Container>> {
         if let Some((s, it)) = &mut entries {
             let iv = shared.span.as_ref().map(|x| x.1).expect("region interval");
-            let Some(e) = it.by_ref().find(|e| entry_intersects(e, s.tid, iv)) else {
+            let Some(e) = it
+                .by_ref()
+                .find(|e| entry_intersects(e, s.tid, iv) && seen_offsets.insert(e.offset()))
+            else {
                 return Ok(None);
             };
             reader.seek(SeekFrom::Start(e.offset()))?;

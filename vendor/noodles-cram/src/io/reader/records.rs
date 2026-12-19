@@ -155,6 +155,21 @@ fn visit_container_with_dyn(
     Ok(true)
 }
 
+/// samx patch: [`visit_container_with`] with core-only decoding (flags, reference ids, MAPQ and
+/// mate fields only), so containers read by [`Reader::read_container`] can be decoded on worker
+/// threads for counting commands (`flagstat`/`idxstats`).
+#[inline]
+pub fn visit_container_core<F>(
+    header: &sam::Header,
+    container: &Container,
+    f: &mut F,
+) -> io::Result<bool>
+where
+    F: FnMut(&crate::Record<'_>) -> io::Result<bool>,
+{
+    super::minimal::for_each_record_with(header, container, true, f)
+}
+
 /// samx patch: [`visit_container_with`] (full decoding) with the tag values left unread where
 /// that is safe (`skip::tags`): records come
 /// without their stored tags (the read group from the RG series is still set).

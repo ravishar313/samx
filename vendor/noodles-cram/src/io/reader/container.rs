@@ -10,14 +10,14 @@ use std::{
 
 use self::{
     block::read_block_as_with,
-    header::read_header,
+    header::read_header_with_eof,
 };
 pub use self::{
     compression_header::read_compression_header_with,
     slice::Slice,
     slice::read_slice_with,
 };
-use crate::container::{CompressionHeader, Header};
+use crate::container::{CompressionHeader, Header, block::ContentType};
 
 /// A CRAM container.
 #[derive(Default)]
@@ -87,17 +87,20 @@ where
     R: Read,
 {
     container.legacy = legacy;
-    match read_header(reader, &mut container.header, legacy)? {
-        0 => Ok(0),
-        len => {
-            // samx patch: grow with the bytes actually read, so a short file that declares a
-            // huge container length can't force a huge allocation.
-            container.src.clear();
-            let n = reader.take(len as u64).read_to_end(&mut container.src)?;
-            if n != len {
-                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
-            }
-            Ok(len)
-        }
+    let (len, is_eof) = read_header_with_eof(reader, &mut container.header, legacy)?;
+    // samx patch: grow with the bytes actually read, so a short file that declares a
+    // huge container length can't force a huge allocation. Also read and validate the EOF
+    // container body (length + compression header block CRC32) so a truncated or damaged
+    // EOF container is rejected.
+    container.src.clear();
+    let n = reader.take(len as u64).read_to_end(&mut container.src)?;
+    if n != len {
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
     }
+    if is_eof {
+        let mut src = &container.src[..];
+        read_block_as_with(&mut src, ContentType::CompressionHeader, legacy)?;
+        return Ok(0);
+    }
+    Ok(len)
 }

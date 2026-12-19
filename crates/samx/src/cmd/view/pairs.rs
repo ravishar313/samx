@@ -214,11 +214,11 @@ fn visit<F>(
 where
     F: FnMut(&[u8]) -> io::Result<bool>,
 {
-    if raw && ir.query_multi_raw(ctx.header, regions, &mut f)? {
+    if raw && ir.query_multi_raw(ctx.in_header, regions, &mut f)? {
         return Ok(());
     }
     let mut buf = Vec::new();
-    ir.query_multi(ctx.header, regions, |rec| {
+    ir.query_multi(ctx.in_header, regions, |rec| {
         let norm;
         let rec = match ctx
             .sam_input
