@@ -1,5 +1,5 @@
 {% set name = "samx" %}
-{% set version = "0.3.0" %}
+{% set version = "0.3.1" %}
 
 package:
   name: {{ name }}
@@ -7,7 +7,7 @@ package:
 
 source:
   url: https://github.com/ravishar313/{{ name }}/archive/refs/tags/v{{ version }}.tar.gz
-  sha256: 8ccc37bf8eeb6e0d40d459e71d23487890cc1c06bb44676c1fa37925af8725e2
+  sha256: 7879766a7af6c2543a92932109028741225044b22f594a91b637884d94d03505
 
 build:
   number: 0
