@@ -499,6 +499,10 @@ pub fn run(args: &[String]) -> Result<u8> {
     let (mut input, header) = match opened {
         Ok((mut i, h)) => {
             i.set_decode_md(decode_md(&ga));
+            i.set_ignore_md5(ga.ignore_md5());
+            if let Some(p) = ga.name_prefix() {
+                i.set_raw_name_prefix(p.as_bytes());
+            }
             i.set_filter(ga.input_filter(&h));
             (Some(i), Some(h))
         }

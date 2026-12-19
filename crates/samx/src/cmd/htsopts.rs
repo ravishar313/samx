@@ -283,6 +283,25 @@ pub fn decode_md(in_opts: &[(String, String)]) -> bool {
         .is_some_and(|(_, v)| atoi(v) == 0)
 }
 
+/// htslib `CRAM_OPT_IGNORE_MD5` from `--input-fmt-option ignore_md5=N` (the last one wins; off
+/// unless non-zero).
+pub fn ignore_md5(in_opts: &[(String, String)]) -> bool {
+    in_opts
+        .iter()
+        .rev()
+        .find(|(n, _)| n.eq_ignore_ascii_case("ignore_md5"))
+        .is_some_and(|(_, v)| atoi(v) != 0)
+}
+
+/// htslib `CRAM_OPT_PREFIX` from `--input-fmt-option name_prefix=STR` (the last one wins).
+pub fn name_prefix(in_opts: &[(String, String)]) -> Option<&str> {
+    in_opts
+        .iter()
+        .rev()
+        .find(|(n, _)| n.eq_ignore_ascii_case("name_prefix"))
+        .map(|(_, v)| v.as_str())
+}
+
 /// C `atoi` (glibc: `(int) strtol(s, NULL, 10)`, the `long` truncated to 32 bits).
 pub fn atoi(s: &str) -> i32 {
     let b = s.as_bytes();
@@ -711,11 +730,26 @@ impl Global {
         decode_md(&self.in_opts)
     }
 
+    /// [`ignore_md5`] from this command's `--input-fmt-option`s.
+    pub fn ignore_md5(&self) -> bool {
+        ignore_md5(&self.in_opts)
+    }
+
+    /// [`name_prefix`] from this command's `--input-fmt-option`s.
+    pub fn name_prefix(&self) -> Option<&str> {
+        name_prefix(&self.in_opts)
+    }
+
     /// `sam_open_format(path, "r", &ga.in)` and `sam_hdr_read` for a record reader: the input
-    /// reference (`reference=` / `--reference`) and `decode_md` applied.
+    /// reference (`reference=` / `--reference`), `decode_md`, `ignore_md5`, and `name_prefix`
+    /// applied.
     pub fn open_input(&self, path: &str, threads: usize) -> Result<(Input, Header), OpenError> {
         let (mut input, header) = Input::open(path, self.input_reference(), threads)?;
         input.set_decode_md(self.decode_md());
+        input.set_ignore_md5(self.ignore_md5());
+        if let Some(p) = self.name_prefix() {
+            input.set_raw_name_prefix(p.as_bytes());
+        }
         input.set_filter(self.input_filter(&header));
         Ok((input, header))
     }

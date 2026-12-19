@@ -128,11 +128,13 @@ impl<'c> Slice<'c> {
             core_data_src,
             external_data_srcs,
             reader::Skip::default(),
+            false,
         )
     }
 
     /// samx patch: [`Self::records`] with series left unread (`skip`). Without a repository no
     /// reference sequence is fetched (minimal decoding does not resolve read bases).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn records_with<'h: 'c, 'ch: 'c>(
         &self,
         reference_sequence_repository: Option<fasta::Repository>,
@@ -141,6 +143,7 @@ impl<'c> Slice<'c> {
         core_data_src: &'c [u8],
         external_data_srcs: &'c [(block::ContentId, Cow<'c, [u8]>)],
         skip: reader::Skip,
+        ignore_md5: bool,
     ) -> io::Result<Records<'c>> {
         let core_data_reader = BitReader::new(core_data_src);
 
@@ -180,6 +183,7 @@ impl<'c> Slice<'c> {
                     compression_header,
                     &self.header,
                     external_data_srcs,
+                    ignore_md5,
                 )? {
                     let n_runs = NRuns::new(&sequence, &self.header);
                     ReferenceSequences::One(sequence, n_runs)
@@ -767,6 +771,7 @@ fn get_slice_reference_sequence<'c>(
     compression_header: &CompressionHeader,
     slice_header: &Header,
     external_data_srcs: &'c [(block::ContentId, Cow<'c, [u8]>)],
+    ignore_md5: bool,
 ) -> io::Result<Option<ReferenceSequence<'c>>> {
     let reference_sequence_context = slice_header.reference_sequence_context();
 
@@ -852,7 +857,9 @@ fn get_slice_reference_sequence<'c>(
 
         // § 8.5 "Slice header block" (2024-09-04): "MD5sums should not be validated if the stored
         // checksum is all-zero."
-        if let Some(expected_md5) = slice_header.reference_md5() {
+        if !ignore_md5
+            && let Some(expected_md5) = slice_header.reference_md5()
+        {
             // samx patch: over the span within the sequence, as htslib (no panic past its end).
             let subsequence = match &reference {
                 ReferenceSequence::External { sequence } => {

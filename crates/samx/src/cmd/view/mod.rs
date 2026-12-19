@@ -608,6 +608,10 @@ fn run_inner(argv: &[String]) -> Result<u8, Exit> {
         return Err(Exit(1));
     }
     reader.set_decode_md(super::htsopts::decode_md(&s.ga.in_opts));
+    reader.set_ignore_md5(super::htsopts::ignore_md5(&s.ga.in_opts));
+    if let Some(p) = super::htsopts::name_prefix(&s.ga.in_opts) {
+        reader.set_raw_name_prefix(p.as_bytes());
+    }
     reader.set_hts_thread_pool(s.ga.threads_given && s.ga.nthreads > 0);
     let sam_input = matches!(reader.format(), Format::Sam | Format::SamGz);
     let header_fail = || {
@@ -900,6 +904,10 @@ fn run_records(
         match IndexedReader::open_with_header(&s.fn_in, idx_file.as_deref(), ropts, Some(header)) {
             Ok(mut ir) => {
                 ir.set_decode_md(super::htsopts::decode_md(&s.ga.in_opts));
+                ir.set_ignore_md5(super::htsopts::ignore_md5(&s.ga.in_opts));
+                if let Some(p) = super::htsopts::name_prefix(&s.ga.in_opts) {
+                    ir.set_raw_name_prefix(p.as_bytes());
+                }
                 ir.set_filter(in_filter.clone());
                 indexed = Some(ir);
             }

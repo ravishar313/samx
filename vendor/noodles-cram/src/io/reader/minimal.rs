@@ -62,6 +62,7 @@ where
             &core_data_src,
             &external_data_srcs,
             skip,
+            false,
         )?;
 
         if !records.for_each_consume(&mut f)? {

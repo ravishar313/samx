@@ -389,6 +389,12 @@ fn head_input<R: io::Read + 'static>(
                 return Ok(());
             };
             reader.set_decode_md(o.ga.decode_md());
+            reader.set_ignore_md5(o.ga.ignore_md5());
+            if let Some(p) = o.ga.name_prefix() {
+                reader.set_raw_name_prefix(p.as_bytes());
+            } else {
+                reader.set_name_prefix(fname);
+            }
             reader.set_filter(super::htsopts::input_filter(&o.ga.in_opts, &header));
             let names = samx_core::raw::ref_names(&header);
             let mut n = 0u64;

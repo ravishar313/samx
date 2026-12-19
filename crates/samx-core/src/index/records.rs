@@ -74,6 +74,7 @@ pub trait ByteSource {
     /// Read until `buf` is full or the stream ends; returns the count.
     fn read_bytes(&mut self, buf: &mut [u8]) -> std::io::Result<usize>;
     /// Skip up to `n` bytes; returns how many were skipped.
+    #[allow(dead_code)]
     fn skip_bytes(&mut self, n: u64) -> std::io::Result<u64>;
 }
 
@@ -136,9 +137,10 @@ pub fn read_bam_header<S: ByteSource>(r: &mut S) -> Result<Vec<Target>, String> 
         return Err(TRUNCATED.into());
     }
     let l_text = u32::from_le_bytes(b4) as u64;
-    if r.skip_bytes(l_text).map_err(|e| hdr_msg(e, false))? != l_text {
-        return Err(TRUNCATED.into());
-    }
+    let large_sq = scan_large_sq_lengths(r, l_text).map_err(|e| match e {
+        ScanSqErr::Truncated => TRUNCATED.to_string(),
+        ScanSqErr::Io(io_err) => hdr_msg(io_err, false),
+    })?;
     if r.read_bytes(&mut b4).map_err(|e| hdr_msg(e, false))? != 4 {
         return Err(TRUNCATED.into());
     }
@@ -165,12 +167,93 @@ pub fn read_bam_header<S: ByteSource>(r: &mut S) -> Result<Vec<Target>, String> 
         if r.read_bytes(&mut b4).map_err(|e| hdr_msg(e, false))? != 4 {
             return Err(TRUNCATED.into());
         }
-        targets.push(Target {
-            name,
-            len: u32::from_le_bytes(b4) as i64,
-        });
+        let mut len = u32::from_le_bytes(b4) as i64;
+        if let Some(&text_ln) = large_sq.get(&name) {
+            len = text_ln;
+        }
+        targets.push(Target { name, len });
     }
     Ok(targets)
+}
+
+enum ScanSqErr {
+    Truncated,
+    Io(std::io::Error),
+}
+
+/// Stream `l_text` bytes of a BAM text header in 64 KiB chunks, collecting only `@SQ` lines whose
+/// `LN` exceeds `u32::MAX` (where BAM's 32-bit binary `l_ref` overflowed per BAM spec §4.2).
+fn scan_large_sq_lengths<S: ByteSource>(
+    r: &mut S,
+    l_text: u64,
+) -> Result<std::collections::HashMap<Vec<u8>, i64>, ScanSqErr> {
+    let mut out = std::collections::HashMap::new();
+    let mut rem = l_text;
+    let mut chunk = [0u8; 64 * 1024];
+    let mut line: Vec<u8> = Vec::new();
+    let mut skip_line = false;
+    let mut finish_line = |line: &mut Vec<u8>, skip_line: &mut bool| {
+        if !*skip_line && let Some((sn, ln)) = parse_large_sq_line(line) {
+            out.entry(sn).or_insert(ln);
+        }
+        line.clear();
+        *skip_line = false;
+    };
+    while rem > 0 {
+        let want = (rem as usize).min(chunk.len());
+        let got = r.read_bytes(&mut chunk[..want]).map_err(ScanSqErr::Io)?;
+        if got == 0 {
+            return Err(ScanSqErr::Truncated);
+        }
+        rem -= got as u64;
+        let mut start = 0;
+        for (i, &b) in chunk[..got].iter().enumerate() {
+            if b == b'\n' || b == 0 {
+                if !skip_line {
+                    if line.len() + (i - start) <= 64 * 1024 {
+                        line.extend_from_slice(&chunk[start..i]);
+                    } else {
+                        skip_line = true;
+                    }
+                }
+                finish_line(&mut line, &mut skip_line);
+                start = i + 1;
+            }
+        }
+        if start < got && !skip_line {
+            let tail = &chunk[start..got];
+            if line.is_empty() && tail.len() >= 4 && !tail.starts_with(b"@SQ\t") {
+                skip_line = true;
+            } else if line.len() + tail.len() <= 64 * 1024 {
+                line.extend_from_slice(tail);
+            } else {
+                skip_line = true;
+            }
+        }
+    }
+    if !line.is_empty() {
+        finish_line(&mut line, &mut skip_line);
+    }
+    Ok(out)
+}
+
+fn parse_large_sq_line(line: &[u8]) -> Option<(Vec<u8>, i64)> {
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let rest = line.strip_prefix(b"@SQ\t")?;
+    let mut sn: Option<&[u8]> = None;
+    let mut ln: Option<i64> = None;
+    for field in rest.split(|&b| b == b'\t') {
+        if let Some(v) = field.strip_prefix(b"SN:") {
+            sn = Some(v);
+        } else if let Some(v) = field.strip_prefix(b"LN:")
+            && let Ok(s) = std::str::from_utf8(v)
+            && let Ok(n) = s.parse::<i64>()
+        {
+            ln = Some(n);
+        }
+    }
+    let (sn, ln) = (sn?, ln?);
+    (ln > i64::from(u32::MAX)).then(|| (sn.to_vec(), ln))
 }
 
 /// `aux_type2size`
