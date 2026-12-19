@@ -2050,14 +2050,17 @@ fn append_cons(
 }
 
 /// For each reference, whether `sam_itr_queryi(idx, tid, 0, HTS_POS_MAX)` is finished at once
-/// (the index has no data for it).
+/// (the index has no data for it). On any index-load error, returns `vec![false; n]`
+/// conservatively so contigs are never silently dropped.
 fn whole_finished(fname: &str, fmt: Format, n: usize) -> Vec<bool> {
+    let (data_path, explicit_idx) = match fname.split_once("##idx##") {
+        Some((p, i)) => (p, Some(i)),
+        None => (fname, None),
+    };
     match fmt {
-        Format::Cram => {
-            let mut has = vec![false; n];
-            if let Some(p) = region::find_index(fname, ".crai")
-                && let Ok(idx) = noodles::cram::crai::fs::read(&p)
-            {
+        Format::Cram => match region::load_crai(data_path, explicit_idx) {
+            Ok(idx) => {
+                let mut has = vec![false; n];
                 for r in &idx {
                     if let Some(t) = r.reference_sequence_id()
                         && t < n
@@ -2065,10 +2068,11 @@ fn whole_finished(fname: &str, fmt: Format, n: usize) -> Vec<bool> {
                         has[t] = true;
                     }
                 }
+                has.into_iter().map(|x| !x).collect()
             }
-            has.into_iter().map(|x| !x).collect()
-        }
-        _ => match samx_core::rawbam::load_index(fname, None) {
+            Err(_) => vec![false; n],
+        },
+        _ => match samx_core::rawbam::load_index(data_path, explicit_idx) {
             Ok(idx) => {
                 let n_idx = idx.reference_sequences().count();
                 (0..n)
@@ -2084,7 +2088,7 @@ fn whole_finished(fname: &str, fmt: Format, n: usize) -> Vec<bool> {
                     })
                     .collect()
             }
-            Err(_) => vec![true; n],
+            Err(_) => vec![false; n],
         },
     }
 }

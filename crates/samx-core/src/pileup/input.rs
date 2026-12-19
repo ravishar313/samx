@@ -518,7 +518,11 @@ fn open_seq(path: &str, opts: &InputOpts) -> Result<(SeqSrc, Header, Format), Op
     let chained = io::Cursor::new(head).chain(stream);
     if fmt == Format::Bam {
         // `bam_hdr_read`'s `bgzf_check_EOF`.
-        crate::hts_log::set_opened_eof(crate::hts_log::check_eof_path(path));
+        if crate::remote::is_url(path) {
+            crate::hts_log::set_opened_eof_remote();
+        } else {
+            crate::hts_log::set_opened_eof(crate::hts_log::check_eof_path(path));
+        }
         let mut r = RawBamReader::new(chained, opts.threads);
         let (text, refs) = r.read_header().map_err(|_| OpenError::Header)?;
         let header = header_from_raw(text, &refs).map_err(|_| OpenError::Header)?;
@@ -532,6 +536,9 @@ fn open_seq(path: &str, opts: &InputOpts) -> Result<(SeqSrc, Header, Format), Op
         shared_reference: opts.shared_reference,
     };
     let buffered: Box<dyn BufRead> = Box::new(BufReader::with_capacity(1 << 16, chained));
+    if crate::remote::is_url(path) {
+        crate::hts_log::set_opened_eof_remote();
+    }
     let mut reader = AlignmentReader::from_reader(buffered, &ropts)
         .map_err(|e| OpenError::Open(e.to_string()))?;
     reader.set_decode_md(opts.decode_md);
@@ -666,12 +673,13 @@ fn open_idx(
         let mut stream =
             crate::io::open_stream(&path).map_err(|e| OpenError::Open(errno_text(&e)))?;
         // `bam_hdr_read`'s `bgzf_check_EOF`.
-        let eof = match &mut stream {
-            crate::io::ByteStream::Local(f) => crate::hts_log::check_eof(f),
+        match &mut stream {
+            crate::io::ByteStream::Local(f) => {
+                crate::hts_log::set_opened_eof(crate::hts_log::check_eof(f));
+            }
             #[cfg(feature = "remote")]
-            crate::io::ByteStream::Remote(_) => None,
-        };
-        crate::hts_log::set_opened_eof(eof);
+            crate::io::ByteStream::Remote(_) => crate::hts_log::set_opened_eof_remote(),
+        }
         let mut reader = RawBamReader::new(BufReader::new(stream), opts.threads);
         let (text, refs) = reader.read_header().map_err(|_| OpenError::Header)?;
         let header = header_from_raw(text, &refs).map_err(|_| OpenError::Header)?;
