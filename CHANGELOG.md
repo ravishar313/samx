@@ -5,6 +5,22 @@ All notable changes to `samx` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1]
+
+CRAM/BAM correctness, validation, thread budgeting, and parallel CRAM stats release (#37).
+
+### Added
+- **Parallel CRAM `flagstat` and `idxstats`**: added multi-threaded ordered CRAM container decoding across `-@ N` workers (~3.2× faster at `-@ 4` vs `-@ 0` with identical output) (#24).
+
+### Fixed
+- **Multi-slice CRAM region queries**: deduplicated `.crai` container offsets across `view`, `depth -r`, `coverage -r`, and threaded CRAM region readers so containers holding multiple slices of the same reference no longer duplicate records (#18).
+- **Truncated first-block BAM detection (`flagstat` / `idxstats`)**: preserved consumed prefix bytes on BGZF read errors and rejected truncated first-block BAMs and empty inputs with non-zero exit status instead of all-zero counts (#19).
+- **CRAM header & EOF container validation**: verified CRAM 3.x header container block CRC32, full gzip trailers, raw block sizes, and EOF container bodies (length and CRC32) so corrupted headers or footers fail cleanly (#20).
+- **CRAM 2.1 deflate trailer verification**: read through to gzip stream EOF in the `flate2` fallback so corrupt CRAM 2.1 deflate blocks fail CRC32/ISIZE checks instead of returning corrupted records (#21).
+- **Thread budgeting (`-@ N`)**: removed the extra dedicated BGZF writer thread, bounded `view` reader/writer pools within `-@ N`, and preserved OS error codes (`raw_os_error`) across sticky threaded write failures (#22).
+- **`view -r` / `-R` on CRAM input**: kept the unpruned input header for CRAM record decoding and region queries while pruning `@RG` only from the output header (#23).
+- **SAM/index compatibility polish**: rejected non-alignment text under `view -H` using htslib's SAM column sniff (accepting mapped, SEQ/QUAL-mismatched, >64 KiB, and split-pipe headerless SAM), allowed `samx index in.cram out.crai` to overwrite an existing `.crai`, accepted empty SAM `B:` arrays with trailing commas (`B:c,`, `B:f,`), and prevented `flagstat` from rejecting FASTA input (#27).
+
 ## [0.3.0]
 
 Native remote & cloud I/O release (synchronous, zero async runtime, self-contained TLS via `rustls` + `ring` across Linux `musl`, macOS, and Windows MSVC).

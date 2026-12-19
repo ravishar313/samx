@@ -4,7 +4,7 @@
 
 All 40 `samtools` subcommands and flags work the same way: swap `samtools` for `samx` (or symlink/rename `samx` as `samtools` / `samtools.exe`) and existing bioinformatics scripts, pipelines, and downstream tools keep working with identical outputs — faster by default and without shared-library headaches.
 
-`v0.3.0` — compatible with `samtools 1.25` · MIT / Apache-2.0.
+`v0.3.1` — compatible with `samtools 1.25` · MIT / Apache-2.0.
 
 ---
 
@@ -42,11 +42,11 @@ pip install samx          # or: uv tool install samx
 Archives plus shell / PowerShell installers for all 6 targets are published on [GitHub Releases](https://github.com/ravishar313/samx/releases):
 ```sh
 # macOS / Linux
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/ravishar313/samx/releases/download/v0.3.0/samx-installer.sh | sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/ravishar313/samx/releases/download/v0.3.1/samx-installer.sh | sh
 ```
 ```powershell
 # Windows PowerShell
-powershell -ExecutionPolicy Bypass -c "irm https://github.com/ravishar313/samx/releases/download/v0.3.0/samx-installer.ps1 | iex"
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/ravishar313/samx/releases/download/v0.3.1/samx-installer.ps1 | iex"
 ```
 Direct archives are available for:
 - `x86_64-pc-windows-msvc` (native Windows `samx.exe`, zero runtime DLLs)
