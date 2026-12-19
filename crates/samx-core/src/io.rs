@@ -672,6 +672,11 @@ impl AlignmentReader {
         )
     }
 
+    /// Adjust the extra decode threads used for CRAM and SAM parsing (`0` = single-threaded).
+    pub fn set_threads(&mut self, threads: usize) {
+        self.threads = threads;
+    }
+
     /// Do not generate MD/NM on CRAM decoding (htslib `CRAM_OPT_DECODE_MD = 0`, as `samtools
     /// fastq` sets). Call before reading records.
     pub fn disable_cram_md(&mut self) {
@@ -849,11 +854,10 @@ impl AlignmentReader {
         let Inner::Cram(r) = &mut self.inner else {
             return Ok(None);
         };
-        let id = |v: Option<io::Result<usize>>| -> io::Result<i32> {
-            Ok(v.transpose()?.map_or(-1, |i| i as i32))
-        };
-        let mut done = true;
-        r.for_each_record_core(header, |rec| {
+        let extract = |rec: &cram::Record<'_>| -> io::Result<(i32, i32, u16, u8)> {
+            let id = |v: Option<io::Result<usize>>| -> io::Result<i32> {
+                Ok(v.transpose()?.map_or(-1, |i| i as i32))
+            };
             let flags = rec.flags()?;
             let tid = id(rec.reference_sequence_id(header))?;
             // htslib decodes the mate reference of an unpaired record as `*`.
@@ -868,7 +872,15 @@ impl AlignmentReader {
                 None if flags.is_unmapped() => 0,
                 None => 255,
             };
-            let more = f(tid, mtid, flags.bits(), mapq)?;
+            Ok((tid, mtid, flags.bits(), mapq))
+        };
+        if self.threads > 0 {
+            return for_each_cram_core_threaded(r, header, self.threads, &extract, f).map(Some);
+        }
+        let mut done = true;
+        r.for_each_record_core(header, |rec| {
+            let (tid, mtid, bits, mapq) = extract(rec)?;
+            let more = f(tid, mtid, bits, mapq)?;
             done &= more;
             Ok(more)
         })?;
@@ -1220,6 +1232,146 @@ fn header_failed() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, sam::samx_log::Reported)
 }
 
+/// Decode CRAM containers in parallel across `workers` threads with core-only decoding
+/// (`visit_container_core`), delivering `(tid, mtid, flag, mapq)` tuples to `f` in exact file
+/// order with bounded container look-ahead.
+fn for_each_cram_core_threaded<R, E>(
+    reader: &mut cram::io::Reader<R>,
+    header: &sam::Header,
+    workers: usize,
+    extract: &E,
+    f: &mut dyn FnMut(i32, i32, u16, u8) -> io::Result<bool>,
+) -> io::Result<bool>
+where
+    R: Read,
+    E: Fn(&cram::Record<'_>) -> io::Result<(i32, i32, u16, u8)> + Sync,
+{
+    use std::collections::BTreeMap;
+    use std::panic::{self, AssertUnwindSafe};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, mpsc};
+
+    #[derive(Default)]
+    struct CoreBatch {
+        recs: Vec<(i32, i32, u16, u8)>,
+        err: Option<io::Error>,
+        log: Vec<u8>,
+    }
+
+    let (job_tx, job_rx) = mpsc::channel::<(usize, cram::io::reader::Container)>();
+    let (done_tx, done_rx) = mpsc::channel::<(usize, cram::io::reader::Container, CoreBatch)>();
+    let job_rx = Mutex::new(job_rx);
+    let stop = AtomicBool::new(false);
+    let ahead = 2 * workers.max(1);
+
+    std::thread::scope(|s| {
+        for _ in 0..workers.max(1) {
+            let done_tx = done_tx.clone();
+            let job_rx = &job_rx;
+            let stop = &stop;
+            s.spawn(move || {
+                cram::samx_log::capture();
+                loop {
+                    let job = job_rx.lock().expect("unpoisoned").recv();
+                    let Ok((i, container)) = job else { break };
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let mut batch = CoreBatch::default();
+                    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                        let mut visit = |rec: &cram::Record<'_>| {
+                            if stop.load(Ordering::Relaxed) {
+                                return Ok(false);
+                            }
+                            batch.recs.push(extract(rec)?);
+                            Ok(true)
+                        };
+                        cram::io::reader::visit_container_core(header, &container, &mut visit)
+                    }));
+                    batch.log = cram::samx_log::take();
+                    match result {
+                        Ok(r) => batch.err = r.err(),
+                        Err(p) => {
+                            let failed = CoreBatch {
+                                err: Some(io::Error::other("CRAM decode thread panicked")),
+                                ..CoreBatch::default()
+                            };
+                            let _ = done_tx.send((i, container, failed));
+                            panic::resume_unwind(p);
+                        }
+                    }
+                    if done_tx.send((i, container, batch)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(done_tx);
+
+        let mut spare: Vec<cram::io::reader::Container> = Vec::new();
+        let mut ready = BTreeMap::new();
+        let (mut sent, mut next) = (0usize, 0usize);
+        let mut read_err = None;
+        let mut eof = false;
+        let res = loop {
+            while !eof && read_err.is_none() && sent - next < ahead {
+                let mut container = spare.pop().unwrap_or_default();
+                match reader.read_container(&mut container) {
+                    Ok(0) => eof = true,
+                    Ok(_) => {
+                        if job_tx.send((sent, container)).is_err() {
+                            break;
+                        }
+                        sent += 1;
+                    }
+                    Err(e) => read_err = Some(e),
+                }
+            }
+            if next == sent {
+                break read_err.map_or(Ok(true), Err);
+            }
+            let batch = loop {
+                if let Some(b) = ready.remove(&next) {
+                    break b;
+                }
+                let Ok((i, container, b)) = done_rx.recv() else {
+                    break CoreBatch {
+                        err: Some(io::Error::other("CRAM decode thread failed")),
+                        ..CoreBatch::default()
+                    };
+                };
+                spare.push(container);
+                ready.insert(i, b);
+            };
+            next += 1;
+            if !batch.log.is_empty() {
+                let _ = io::stderr().lock().write_all(&batch.log);
+            }
+            for (tid, mtid, bits, mapq) in batch.recs {
+                match f(tid, mtid, bits, mapq) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        stop.store(true, Ordering::Relaxed);
+                        drop(job_tx);
+                        return Ok(false);
+                    }
+                    Err(e) => {
+                        stop.store(true, Ordering::Relaxed);
+                        drop(job_tx);
+                        return Err(e);
+                    }
+                }
+            }
+            if let Some(e) = batch.err {
+                break Err(e);
+            }
+        };
+        stop.store(true, Ordering::Relaxed);
+        drop(job_tx);
+        res
+    })
+}
+
 /// The lines of a SAM header text (htslib counts each as it reads it).
 fn count_lines(text: &[u8]) -> u64 {
     let n = memchr::memchr_iter(b'\n', text).count() as u64;
@@ -1402,14 +1554,7 @@ pub struct AlignmentWriter {
 impl AlignmentWriter {
     pub fn new(out: Output, opts: WriterOptions) -> io::Result<Self> {
         let level = opts.level.map_or(-1, |n| i32::from(n.min(9)));
-        // `-@ N` gives htslib's BGZF writer a pool of N threads; samx's writer needs two or more
-        // to compress on workers (same bytes either way).
-        let threads = if opts.threads > 0 {
-            opts.threads.max(2)
-        } else {
-            1
-        };
-        let bgzf = |out| Box::new(BgzfWriter::new(out, level, threads));
+        let bgzf = |out| Box::new(BgzfWriter::with_extra_threads(out, level, opts.threads));
         let text = |out| {
             if opts.bgzf {
                 TextOut::Bgzf(bgzf(out))

@@ -350,12 +350,19 @@ pub fn nonexistent_or_index(path: &str) -> bool {
     if is_index_magic(&buf) {
         return true;
     }
-    if bgzf::check_header(&buf).is_some() {
-        let mut r = bgzf::Reader::new(&buf[..]);
+    if let Some(is_bgzf) = bgzf::check_header(&buf) {
         let mut s = [0u8; 256];
-        if let Ok(n) = r.read(&mut s) {
+        let got = if is_bgzf {
+            bgzf::Reader::new(&buf[..]).read(&mut s)
+        } else {
+            flate2::read::MultiGzDecoder::new(&buf[..]).read(&mut s)
+        };
+        if let Ok(n) = got {
             let s = &s[..n];
             if is_index_magic(s) {
+                return true;
+            }
+            if ext == "crai" && s.is_empty() {
                 return true;
             }
             // CRAI: gzip text with six integer columns.

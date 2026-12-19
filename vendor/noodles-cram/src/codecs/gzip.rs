@@ -27,7 +27,17 @@ pub fn decode(src: &[u8], dst: &mut [u8]) -> io::Result<()> {
     }
 
     let mut decoder = GzDecoder::new(src);
-    decoder.read_exact(dst)
+    decoder.read_exact(dst)?;
+    // samx patch: read past `dst` so flate2 consumes and verifies the gzip CRC32 + ISIZE trailer
+    // and rejects trailing uncompressed data.
+    let mut extra = [0u8; 1];
+    if decoder.read(&mut extra)? != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trailing data in gzip block",
+        ));
+    }
+    Ok(())
 }
 
 /// One gzip member of exactly `dst.len()` bytes, decompressed with libdeflate.

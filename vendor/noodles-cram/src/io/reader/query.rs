@@ -1,7 +1,7 @@
 mod records;
 
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     io::{self, Read, Seek, SeekFrom},
     slice,
 };
@@ -31,6 +31,8 @@ where
 
     container: Container,
     records: VecDeque<sam::alignment::RecordBuf>,
+    // samx patch: deduplicate multi-slice containers that appear multiple times in .crai.
+    seen_offsets: HashSet<u64>,
 }
 
 impl<'r, 'h: 'r, 'i: 'r, R> Query<'r, 'h, 'i, R>
@@ -56,6 +58,7 @@ where
 
             container: Container::default(),
             records: VecDeque::new(),
+            seen_offsets: HashSet::new(),
         }
     }
 
@@ -144,8 +147,14 @@ where
             ..
         } = self;
 
+        let mut seen_offsets = HashSet::new();
+
         for index_record in index {
             if !index_record_intersects(index_record, id, interval) {
+                continue;
+            }
+
+            if !seen_offsets.insert(index_record.offset()) {
                 continue;
             }
 
@@ -175,6 +184,10 @@ where
         let index_record = self.index.next()?;
 
         if !index_record_intersects(index_record, self.reference_sequence_id, self.interval) {
+            return Some(Ok(()));
+        }
+
+        if !self.seen_offsets.insert(index_record.offset()) {
             return Some(Ok(()));
         }
 

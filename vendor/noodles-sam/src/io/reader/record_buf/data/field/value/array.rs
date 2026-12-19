@@ -61,6 +61,20 @@ pub(super) fn parse_array(src: &mut &[u8]) -> Result<Array, ParseError> {
 
     let subtype = parse_subtype(src).map_err(ParseError::InvalidSubtype)?;
 
+    // samx patch: htslib allows an empty `B:` array written with a trailing comma (`B:c,`).
+    if *src == [DELIMITER] {
+        *src = &[];
+        return Ok(match subtype {
+            Subtype::Int8 => Array::Int8(Vec::new()),
+            Subtype::UInt8 => Array::UInt8(Vec::new()),
+            Subtype::Int16 => Array::Int16(Vec::new()),
+            Subtype::UInt16 => Array::UInt16(Vec::new()),
+            Subtype::Int32 => Array::Int32(Vec::new()),
+            Subtype::UInt32 => Array::UInt32(Vec::new()),
+            Subtype::Float => Array::Float(Vec::new()),
+        });
+    }
+
     match subtype {
         Subtype::Int8 => {
             let mut values = Vec::new();
@@ -167,30 +181,37 @@ mod tests {
         }
 
         t(b"c", Array::Int8(vec![]));
+        t(b"c,", Array::Int8(vec![]));
         t(b"c,0", Array::Int8(vec![0]));
         t(b"c,0,0", Array::Int8(vec![0, 0]));
 
         t(b"C", Array::UInt8(vec![]));
+        t(b"C,", Array::UInt8(vec![]));
         t(b"C,0", Array::UInt8(vec![0]));
         t(b"C,0,0", Array::UInt8(vec![0, 0]));
 
         t(b"s", Array::Int16(vec![]));
+        t(b"s,", Array::Int16(vec![]));
         t(b"s,0", Array::Int16(vec![0]));
         t(b"s,0,0", Array::Int16(vec![0, 0]));
 
         t(b"S", Array::UInt16(vec![]));
+        t(b"S,", Array::UInt16(vec![]));
         t(b"S,0", Array::UInt16(vec![0]));
         t(b"S,0,0", Array::UInt16(vec![0, 0]));
 
         t(b"i", Array::Int32(vec![]));
+        t(b"i,", Array::Int32(vec![]));
         t(b"i,0", Array::Int32(vec![0]));
         t(b"i,0,0", Array::Int32(vec![0, 0]));
 
         t(b"I", Array::UInt32(vec![]));
+        t(b"I,", Array::UInt32(vec![]));
         t(b"I,0", Array::UInt32(vec![0]));
         t(b"I,0,0", Array::UInt32(vec![0, 0]));
 
         t(b"f", Array::Float(vec![]));
+        t(b"f,", Array::Float(vec![]));
         t(b"f,0", Array::Float(vec![0.0]));
         t(b"f,0,0", Array::Float(vec![0.0, 0.0]));
     }

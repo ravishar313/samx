@@ -1,44 +1,82 @@
 use std::io::{self, Read};
 
-use flate2::read::GzDecoder;
+use flate2::CrcReader;
 
 use crate::{
     container::block::{CompressionMethod, ContentType},
-    io::reader::num::{read_itf8, read_itf8_as, read_u8},
+    io::reader::num::{read_itf8, read_itf8_as, read_u8, read_u32_le},
 };
 
-pub(super) fn read_block<R>(reader: &mut R) -> io::Result<Box<dyn Read + '_>>
+pub(super) fn read_block<R>(reader: &mut R, legacy: bool) -> io::Result<Box<dyn Read + '_>>
 where
     R: Read,
 {
-    let compression_method = read_compression_method(reader)?;
+    // samx patch: verify the header block CRC32 (CRAM 3.x+) and full gzip CRC32/ISIZE trailer
+    // instead of skipping the block CRC32.
+    let mut crc_reader = CrcReader::new(reader);
 
-    let content_type = read_content_type(reader)?;
+    let compression_method = read_compression_method(&mut crc_reader)?;
+
+    let content_type = read_content_type(&mut crc_reader)?;
     validate_content_type(content_type)?;
 
-    let _content_type_id = read_itf8(reader)?;
-    let compressed_size = read_itf8_as(reader)?;
-    let uncompressed_size = read_itf8_as(reader)?;
+    let _content_type_id = read_itf8(&mut crc_reader)?;
+    let compressed_size: usize = read_itf8_as(&mut crc_reader)?;
+    let uncompressed_size: usize = read_itf8_as(&mut crc_reader)?;
 
-    let reader: Box<dyn Read + '_> = match compression_method {
-        CompressionMethod::None => Box::new(reader.take(uncompressed_size)),
-        CompressionMethod::Gzip => Box::new(GzDecoder::new(reader.take(compressed_size))),
-        _ => {
+    let mut data = Vec::new();
+    let n = crc_reader
+        .by_ref()
+        .take(compressed_size as u64)
+        .read_to_end(&mut data)?;
+    if n != compressed_size {
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+    }
+
+    if !legacy {
+        let actual_crc32 = crc_reader.crc().sum();
+        let expected_crc32 = read_u32_le(crc_reader.into_inner())?;
+        if actual_crc32 != expected_crc32 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "invalid block compression method: expected {:?} or {:?}, got {:?}",
-                    CompressionMethod::None,
-                    CompressionMethod::Gzip,
-                    compression_method,
+                    "header block checksum mismatch: expected {expected_crc32:08x}, got {actual_crc32:08x}"
                 ),
             ));
         }
+    }
+
+    let decoded = if uncompressed_size == 0 {
+        Vec::new()
+    } else {
+        match compression_method {
+            CompressionMethod::None => data,
+            CompressionMethod::Gzip => {
+                if uncompressed_size > data.len().saturating_mul(1032).saturating_add(1024) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid header block uncompressed size",
+                    ));
+                }
+                let mut dst = vec![0; uncompressed_size];
+                crate::codecs::gzip::decode(&data, &mut dst)?;
+                dst
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "invalid block compression method: expected {:?} or {:?}, got {:?}",
+                        CompressionMethod::None,
+                        CompressionMethod::Gzip,
+                        compression_method,
+                    ),
+                ));
+            }
+        }
     };
 
-    // Skip CRC32.
-
-    Ok(reader)
+    Ok(Box::new(io::Cursor::new(decoded)))
 }
 
 pub fn read_compression_method<R>(reader: &mut R) -> io::Result<CompressionMethod>

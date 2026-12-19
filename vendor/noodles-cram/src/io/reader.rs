@@ -25,7 +25,7 @@ pub use self::{
     query::Query,
     query::{index_record_intersects, intersects as record_intersects},
     records::Records,
-    records::{visit_container_with, visit_container_without_tags},
+    records::{visit_container_core, visit_container_with, visit_container_without_tags},
 };
 use self::container::read_container_with;
 use crate::{FileDefinition, crai};

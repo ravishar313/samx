@@ -205,10 +205,16 @@ enum Mode {
         sink: Sink,
     },
     Multi {
-        jobs: Option<mpsc::SyncSender<Job>>,
+        jobs: Option<mpsc::Sender<Job>>,
+        done: mpsc::Receiver<Done>,
         workers: Vec<thread::JoinHandle<()>>,
-        writer: Option<thread::JoinHandle<io::Result<Sink>>>,
         raw_pool: Arc<BufPool>,
+        comp_pool: Arc<BufPool>,
+        sink: Sink,
+        held: BTreeMap<u64, Done>,
+        next_seq: u64,
+        max_in_flight: usize,
+        failed: Option<io::Error>,
     },
 }
 
@@ -249,23 +255,29 @@ pub struct BgzfWriter {
 }
 
 impl BgzfWriter {
-    /// `threads` > 1 compresses on that many worker threads (samtools' `-@` pool).
+    /// `threads` > 1 compresses on `threads - 1` extra worker threads (so total threads stay
+    /// within `threads`).
     pub fn new(out: Output, level: i32, threads: usize) -> Self {
+        Self::with_extra_threads(out, level, threads.saturating_sub(1))
+    }
+
+    /// Compress on `extra_threads` additional worker threads (`0` = single-threaded). Completed
+    /// blocks are written in order on the caller's thread, so no separate writer thread is
+    /// spawned.
+    pub fn with_extra_threads(out: Output, level: i32, extra_threads: usize) -> Self {
         let sink = Sink {
             out,
             caddr: 0,
             idx: None,
         };
-        let mode = if threads > 1 {
-            let (jtx, jrx) = mpsc::sync_channel::<Job>(threads * 4);
+        let mode = if extra_threads > 0 {
+            let max_in_flight = (extra_threads * 4).max(4);
+            let (jtx, jrx) = mpsc::channel::<Job>();
             let jrx = Arc::new(Mutex::new(jrx));
-            // Bounded too, so a slow consumer holds back the workers and, through the job
-            // queue, the producer (the writer thread always drains this channel, so no
-            // deadlock: blocks in flight are at most the two queues plus one per worker).
-            let (dtx, drx) = mpsc::sync_channel::<Done>(threads * 4);
-            let raw_pool = BufPool::new(threads * 4, BLOCK_SIZE);
-            let comp_pool = BufPool::new(threads * 4, MAX_BLOCK_SIZE);
-            let workers: Vec<_> = (0..threads)
+            let (dtx, drx) = mpsc::channel::<Done>();
+            let raw_pool = BufPool::new(max_in_flight, BLOCK_SIZE);
+            let comp_pool = BufPool::new(max_in_flight, MAX_BLOCK_SIZE);
+            let workers: Vec<_> = (0..extra_threads)
                 .filter_map(|i| {
                     let jrx = Arc::clone(&jrx);
                     let dtx = dtx.clone();
@@ -322,70 +334,17 @@ impl BgzfWriter {
                     sink,
                 }
             } else {
-                let sink_slot = Arc::new(Mutex::new(Some(sink)));
-                let thread_sink = Arc::clone(&sink_slot);
-                let writer_pool = Arc::clone(&comp_pool);
-                let spawned = thread::Builder::new()
-                    .name("bgzf-writer".into())
-                    .spawn(move || {
-                        let mut sink = thread_sink
-                            .lock()
-                            .ok()
-                            .and_then(|mut s| s.take())
-                            .expect("sink handed to writer thread");
-                        let mut next = 0u64;
-                        let mut held: BTreeMap<u64, Done> = BTreeMap::new();
-                        let mut failed: Option<io::Error> = None;
-                        for d in drx {
-                            held.insert(d.seq, d);
-                            while let Some(d) = held.remove(&next) {
-                                next += 1;
-                                if failed.is_some() {
-                                    if let Ok(c) = d.comp {
-                                        writer_pool.put(c);
-                                    }
-                                    continue;
-                                }
-                                match d.comp {
-                                    Ok(c) => {
-                                        let r = sink.put(&c, d.ulen, &d.entries, d.init);
-                                        writer_pool.put(c);
-                                        if let Err(e) = r {
-                                            failed = Some(e);
-                                        }
-                                    }
-                                    Err(e) => failed = Some(e),
-                                }
-                            }
-                        }
-                        match failed {
-                            Some(e) => Err(e),
-                            None => Ok(sink),
-                        }
-                    });
-                match spawned {
-                    Ok(writer) => Mode::Multi {
-                        jobs: Some(jtx),
-                        workers,
-                        writer: Some(writer),
-                        raw_pool,
-                    },
-                    Err(_) => {
-                        drop(jtx);
-                        for w in workers {
-                            let _ = w.join();
-                        }
-                        let sink = sink_slot
-                            .lock()
-                            .ok()
-                            .and_then(|mut s| s.take())
-                            .expect("sink not taken when writer spawn failed");
-                        Mode::Single {
-                            comp: None,
-                            cbuf: Vec::with_capacity(MAX_BLOCK_SIZE),
-                            sink,
-                        }
-                    }
+                Mode::Multi {
+                    jobs: Some(jtx),
+                    done: drx,
+                    workers,
+                    raw_pool,
+                    comp_pool,
+                    sink,
+                    held: BTreeMap::new(),
+                    next_seq: 0,
+                    max_in_flight,
+                    failed: None,
                 }
             }
         } else {
@@ -406,6 +365,73 @@ impl BgzfWriter {
         }
     }
 
+    fn flush_held(
+        held: &mut BTreeMap<u64, Done>,
+        next_seq: &mut u64,
+        sink: &mut Sink,
+        comp_pool: &BufPool,
+        failed: &mut Option<io::Error>,
+    ) {
+        while let Some(d) = held.remove(next_seq) {
+            *next_seq += 1;
+            if failed.is_some() {
+                if let Ok(c) = d.comp {
+                    comp_pool.put(c);
+                }
+                continue;
+            }
+            match d.comp {
+                Ok(c) => {
+                    let r = sink.put(&c, d.ulen, &d.entries, d.init);
+                    comp_pool.put(c);
+                    if let Err(e) = r {
+                        *failed = Some(e);
+                    }
+                }
+                Err(e) => *failed = Some(e),
+            }
+        }
+    }
+
+    fn submit_job(&mut self, job: Job) -> io::Result<()> {
+        let Mode::Multi {
+            jobs,
+            done,
+            comp_pool,
+            sink,
+            held,
+            next_seq,
+            max_in_flight,
+            failed,
+            ..
+        } = &mut self.mode
+        else {
+            unreachable!("submit_job called in Single mode");
+        };
+        while let Ok(d) = done.try_recv() {
+            held.insert(d.seq, d);
+            Self::flush_held(held, next_seq, sink, comp_pool, failed);
+        }
+        while (self.seq - *next_seq) as usize >= *max_in_flight {
+            let Ok(d) = done.recv() else {
+                return Err(failed
+                    .take()
+                    .unwrap_or_else(|| io::Error::other("BGZF compression threads stopped")));
+            };
+            held.insert(d.seq, d);
+            Self::flush_held(held, next_seq, sink, comp_pool, failed);
+        }
+        if let Some(e) = failed.take() {
+            return Err(e);
+        }
+        let sent = jobs.as_ref().is_some_and(|j| j.send(job).is_ok());
+        if !sent {
+            return Err(io::Error::other("BGZF compression threads stopped"));
+        }
+        self.seq += 1;
+        Ok(())
+    }
+
     /// Send the current block (possibly empty but carrying index entries) to be written.
     fn emit(&mut self) -> io::Result<()> {
         let entries = std::mem::take(&mut self.entries);
@@ -419,8 +445,9 @@ impl BgzfWriter {
                 }
                 sink.put(cbuf, self.block.len(), &entries, init)?;
                 self.block.clear();
+                Ok(())
             }
-            Mode::Multi { jobs, raw_pool, .. } => {
+            Mode::Multi { raw_pool, .. } => {
                 let data = std::mem::replace(&mut self.block, raw_pool.get());
                 let job = Job {
                     seq: self.seq,
@@ -429,14 +456,9 @@ impl BgzfWriter {
                     init,
                     pre: None,
                 };
-                self.seq += 1;
-                let sent = jobs.as_ref().is_some_and(|j| j.send(job).is_ok());
-                if !sent {
-                    return Err(io::Error::other("BGZF compression threads stopped"));
-                }
+                self.submit_job(job)
             }
         }
-        Ok(())
     }
 
     /// `bgzf_write`
@@ -506,7 +528,7 @@ impl BgzfWriter {
         let init = self.init.take();
         match &mut self.mode {
             Mode::Single { sink, .. } => sink.put(&raw_block, ulen, &entries, init),
-            Mode::Multi { jobs, .. } => {
+            Mode::Multi { .. } => {
                 let job = Job {
                     seq: self.seq,
                     data: raw_block,
@@ -514,12 +536,7 @@ impl BgzfWriter {
                     init,
                     pre: Some(ulen),
                 };
-                self.seq += 1;
-                if jobs.as_ref().is_some_and(|j| j.send(job).is_ok()) {
-                    Ok(())
-                } else {
-                    Err(io::Error::other("BGZF compression threads stopped"))
-                }
+                self.submit_job(job)
             }
         }
     }
@@ -534,18 +551,27 @@ impl BgzfWriter {
             Mode::Single { sink, .. } => sink,
             Mode::Multi {
                 mut jobs,
+                done,
                 workers,
-                mut writer,
+                comp_pool,
+                mut sink,
+                mut held,
+                mut next_seq,
+                mut failed,
                 ..
             } => {
                 jobs.take();
+                for d in done {
+                    held.insert(d.seq, d);
+                    Self::flush_held(&mut held, &mut next_seq, &mut sink, &comp_pool, &mut failed);
+                }
                 for w in workers {
                     let _ = w.join();
                 }
-                match writer.take().map(|w| w.join()) {
-                    Some(Ok(r)) => r?,
-                    _ => return Err(io::Error::other("BGZF writer thread failed")),
+                if let Some(e) = failed {
+                    return Err(e);
                 }
+                sink
             }
         };
         let index = sink.idx.take().map(|mut st| match st.error.take() {
@@ -588,6 +614,27 @@ mod tests {
         let out = buf.lock().unwrap().clone();
         assert_eq!(crate::index::bgzf_decompress(&out).unwrap(), data);
         out
+    }
+
+    #[test]
+    fn with_extra_threads_spawns_exact_worker_count_and_matches_single_thread() {
+        let baseline = run(1, -1);
+        for extra in [0usize, 1, 2, 4] {
+            let buf = Arc::new(Mutex::new(Vec::new()));
+            let mut w =
+                BgzfWriter::with_extra_threads(Box::new(Shared(Arc::clone(&buf))), -1, extra);
+            match &w.mode {
+                Mode::Single { .. } => assert_eq!(extra, 0),
+                Mode::Multi { workers, .. } => assert_eq!(workers.len(), extra),
+            }
+            let data: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
+            for chunk in data.chunks(777) {
+                w.flush_try(chunk.len()).unwrap();
+                w.write(chunk).unwrap();
+            }
+            w.finish().unwrap();
+            assert_eq!(*buf.lock().unwrap(), baseline);
+        }
     }
 
     #[test]
