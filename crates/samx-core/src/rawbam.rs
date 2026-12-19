@@ -126,7 +126,6 @@ impl<R: Read> RawBamReader<R> {
                 len: i64::from(u32::from_le_bytes(n)),
             });
         }
-        // htslib takes the text's LN when the binary length field overflowed (>= 2^32).
         Ok((text, refs))
     }
 
@@ -379,7 +378,9 @@ pub fn query_chunks(
     end: u64,
 ) -> io::Result<Vec<(u64, u64)>> {
     const POS_MAX: u64 = i64::MAX as u64;
-    let max = 1u64 << (u32::from(index.min_shift()) + 3 * u32::from(index.depth()));
+    let shift =
+        u32::from(index.min_shift()).saturating_add(3u32.saturating_mul(u32::from(index.depth())));
+    let max = if shift >= 63 { POS_MAX } else { 1u64 << shift };
     if beg >= max {
         return Ok(Vec::new());
     }
@@ -518,5 +519,22 @@ impl RawBamQuery {
             }
         }
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_chunks_guards_large_shift_without_panic() {
+        let csi = noodles::csi::Index::builder()
+            .set_min_shift(30)
+            .set_depth(15)
+            .build();
+        // min_shift + 3 * depth = 75 >= 64: must not shift-overflow panic and must return
+        // InvalidData (missing ref / unsupported geometry).
+        let res = query_chunks(&csi, 0, 0, 100);
+        assert!(res.is_err());
     }
 }

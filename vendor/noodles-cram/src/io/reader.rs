@@ -25,9 +25,12 @@ pub use self::{
     query::Query,
     query::{index_record_intersects, intersects as record_intersects},
     records::Records,
-    records::{visit_container_core, visit_container_with, visit_container_without_tags},
+    records::{
+        visit_container_core, visit_container_with, visit_container_with_ignore_md5,
+        visit_container_without_tags, visit_container_without_tags_ignore_md5,
+    },
 };
-use self::container::read_container_with;
+use self::container::read_container_with_opts;
 use crate::{FileDefinition, crai};
 
 /// A CRAM reader.
@@ -57,6 +60,8 @@ pub struct Reader<R> {
     reference_sequence_repository: fasta::Repository,
     /// samx patch: minimal decoding (see [`Reader::set_minimal_decoding`]).
     pub(crate) minimal: bool,
+    /// samx patch: skip slice reference MD5 verification (`CRAM_OPT_IGNORE_MD5`).
+    pub(crate) ignore_md5: bool,
     /// samx patch: the file's version, `major << 8 | minor` (0 until the file definition is
     /// read: then 3.x framing), shared with the header reader that reads it.
     pub(crate) version: Arc<AtomicU16>,
@@ -137,6 +142,16 @@ where
     /// sequence is fetched.
     pub fn set_minimal_decoding(&mut self, minimal: bool) {
         self.minimal = minimal;
+    }
+
+    /// samx patch: skip slice reference MD5 verification (`--input-fmt-option ignore_md5=1`).
+    pub fn set_ignore_md5(&mut self, ignore_md5: bool) {
+        self.ignore_md5 = ignore_md5;
+    }
+
+    /// samx patch: whether slice reference MD5 verification is disabled.
+    pub fn ignore_md5(&self) -> bool {
+        self.ignore_md5
     }
 
     /// samx patch: public, for [`visit_container_with`].
@@ -306,7 +321,7 @@ where
             ));
         }
         let mut src = (&len[..]).chain(&mut self.inner);
-        let n = read_container_with(&mut src, container, major < 3)?;
+        let n = read_container_with_opts(&mut src, container, major < 3, self.ignore_md5)?;
         // `read_container_with` gives 0 for the EOF container (htslib reads past it as an
         // empty container; samx stops there, so the end is the expected one).
         self.empty_container = n == 0;

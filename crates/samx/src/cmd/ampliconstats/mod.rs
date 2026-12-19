@@ -405,6 +405,10 @@ impl Run {
             Ok((i, _)) if i.is_unrecognised() => Err(()),
             Ok((mut i, h)) => {
                 i.set_decode_md(super::ampliconclip::decode_md(&self.ga));
+                i.set_ignore_md5(self.ga.ignore_md5());
+                if let Some(p) = self.ga.name_prefix() {
+                    i.set_raw_name_prefix(p.as_bytes());
+                }
                 i.set_filter(self.ga.input_filter(&h));
                 Ok((i, h))
             }

@@ -63,8 +63,10 @@ impl<'c> Block<'c> {
     }
 }
 
-/// samx patch: `legacy` is CRAM 2.x framing (no CRC32 after the block).
-fn read_block<'c>(src: &mut &'c [u8], legacy: bool) -> io::Result<Block<'c>> {
+/// samx patch: `legacy` is CRAM 2.x framing (no CRC32 after the block); `ignore_crc32` skips
+/// block CRC32 verification when `CRAM_OPT_IGNORE_MD5` (`ignore_md5=1`) is set (matching htslib
+/// `cram_io.c`).
+fn read_block<'c>(src: &mut &'c [u8], legacy: bool, ignore_crc32: bool) -> io::Result<Block<'c>> {
     let original_src = *src;
 
     let mut compression_method = read_compression_method(src)?;
@@ -80,21 +82,19 @@ fn read_block<'c>(src: &mut &'c [u8], legacy: bool) -> io::Result<Block<'c>> {
         .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
 
     let end = original_src.len() - src.len();
-    let actual_crc32 = crc32(&original_src[..end]);
-
-    let expected_crc32 = if legacy {
-        actual_crc32
-    } else {
-        read_u32_le(src)?
-    };
-
-    if actual_crc32 != expected_crc32 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "container block checksum mismatch: expected {expected_crc32:08x}, got {actual_crc32:08x}"
-            ),
-        ));
+    if !legacy {
+        let expected_crc32 = read_u32_le(src)?;
+        if !ignore_crc32 {
+            let actual_crc32 = crc32(&original_src[..end]);
+            if actual_crc32 != expected_crc32 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "container block checksum mismatch: expected {expected_crc32:08x}, got {actual_crc32:08x}"
+                    ),
+                ));
+            }
+        }
     }
 
     // § 8 "Block structure" (2024-09-04): "Blocks with a raw (uncompressed) size of zero are
@@ -112,13 +112,15 @@ fn read_block<'c>(src: &mut &'c [u8], legacy: bool) -> io::Result<Block<'c>> {
     })
 }
 
-/// Reads a block of `content_type` (samx patch: CRAM 2.x framing when `legacy`).
-pub fn read_block_as_with<'c>(
+/// Reads a block of `content_type` (samx patch: CRAM 2.x framing when `legacy`, skipping block
+/// CRC32 verification when `ignore_crc32` is set under `CRAM_OPT_IGNORE_MD5`).
+pub fn read_block_as_with_opts<'c>(
     src: &mut &'c [u8],
     content_type: ContentType,
     legacy: bool,
+    ignore_crc32: bool,
 ) -> io::Result<Block<'c>> {
-    let block = read_block(src, legacy)?;
+    let block = read_block(src, legacy, ignore_crc32)?;
     validate_content_type(block.content_type, content_type)?;
     Ok(block)
 }

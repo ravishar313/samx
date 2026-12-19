@@ -229,12 +229,14 @@ where
 
             let (core_data_src, external_data_srcs) = slice.decode_blocks()?;
 
-            let records = slice.records(
-                self.reader.reference_sequence_repository.clone(),
+            let records = slice.records_with(
+                Some(self.reader.reference_sequence_repository.clone()),
                 self.header,
                 &compression_header,
                 &core_data_src,
                 &external_data_srcs,
+                super::container::slice::reader::Skip::default(),
+                self.reader.ignore_md5,
             )?;
 
             for record in &records {

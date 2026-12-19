@@ -14,7 +14,7 @@ use self::{
     reader::{ExternalDataReaders, Reader},
     records::{Record, record::Name},
 };
-use super::read_block_as_with;
+use super::block::read_block_as_with_opts;
 use crate::{
     calculate_normalized_sequence_digest,
     container::{
@@ -34,6 +34,8 @@ pub struct Slice<'c> {
     src: &'c [u8],
     // samx patch: CRAM 2.x block framing.
     legacy: bool,
+    // samx patch: skip block CRC32 verification (`CRAM_OPT_IGNORE_MD5`).
+    ignore_crc32: bool,
 }
 
 impl<'c> Slice<'c> {
@@ -57,7 +59,8 @@ impl<'c> Slice<'c> {
     ) -> io::Result<(Cow<'c, [u8]>, Vec<(block::ContentId, Cow<'c, [u8]>)>)> {
         let mut src = self.src;
 
-        let block = read_block_as_with(&mut src, ContentType::CoreData, self.legacy)?;
+        let block =
+            read_block_as_with_opts(&mut src, ContentType::CoreData, self.legacy, self.ignore_crc32)?;
         let core_data_src = block.decode()?;
 
         // samx patch: a slice header with no blocks (it needs the core block) is an error, not an
@@ -68,7 +71,12 @@ impl<'c> Slice<'c> {
             })?;
         let mut external_data_srcs = Vec::with_capacity(external_data_block_count.min(1024));
         for _ in 0..external_data_block_count {
-            let block = read_block_as_with(&mut src, ContentType::ExternalData, self.legacy)?;
+            let block = read_block_as_with_opts(
+                &mut src,
+                ContentType::ExternalData,
+                self.legacy,
+                self.ignore_crc32,
+            )?;
             if !skip.contains(&block.content_id) {
                 external_data_srcs.push((block.content_id, block.decode()?));
             }
@@ -128,11 +136,13 @@ impl<'c> Slice<'c> {
             core_data_src,
             external_data_srcs,
             reader::Skip::default(),
+            false,
         )
     }
 
     /// samx patch: [`Self::records`] with series left unread (`skip`). Without a repository no
     /// reference sequence is fetched (minimal decoding does not resolve read bases).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn records_with<'h: 'c, 'ch: 'c>(
         &self,
         reference_sequence_repository: Option<fasta::Repository>,
@@ -141,6 +151,7 @@ impl<'c> Slice<'c> {
         core_data_src: &'c [u8],
         external_data_srcs: &'c [(block::ContentId, Cow<'c, [u8]>)],
         skip: reader::Skip,
+        ignore_md5: bool,
     ) -> io::Result<Records<'c>> {
         let core_data_reader = BitReader::new(core_data_src);
 
@@ -180,6 +191,7 @@ impl<'c> Slice<'c> {
                     compression_header,
                     &self.header,
                     external_data_srcs,
+                    ignore_md5,
                 )? {
                     let n_runs = NRuns::new(&sequence, &self.header);
                     ReferenceSequences::One(sequence, n_runs)
@@ -313,12 +325,19 @@ thread_local! {
 }
 
 /// Reads a slice (samx patch: of a CRAM 2.x container when `legacy`).
-pub fn read_slice_with<'c>(src: &mut &'c [u8], legacy: bool) -> io::Result<Slice<'c>> {
-    let header = read_header(src, legacy)?;
+/// samx patch: reads a slice, honoring CRAM 2.x framing (`legacy`) and `ignore_crc32`
+/// (`CRAM_OPT_IGNORE_MD5`).
+pub fn read_slice_with_opts<'c>(
+    src: &mut &'c [u8],
+    legacy: bool,
+    ignore_crc32: bool,
+) -> io::Result<Slice<'c>> {
+    let header = read_header(src, legacy, ignore_crc32)?;
     Ok(Slice {
         header,
         src,
         legacy,
+        ignore_crc32,
     })
 }
 
@@ -767,6 +786,7 @@ fn get_slice_reference_sequence<'c>(
     compression_header: &CompressionHeader,
     slice_header: &Header,
     external_data_srcs: &'c [(block::ContentId, Cow<'c, [u8]>)],
+    ignore_md5: bool,
 ) -> io::Result<Option<ReferenceSequence<'c>>> {
     let reference_sequence_context = slice_header.reference_sequence_context();
 
@@ -852,7 +872,9 @@ fn get_slice_reference_sequence<'c>(
 
         // § 8.5 "Slice header block" (2024-09-04): "MD5sums should not be validated if the stored
         // checksum is all-zero."
-        if let Some(expected_md5) = slice_header.reference_md5() {
+        if !ignore_md5
+            && let Some(expected_md5) = slice_header.reference_md5()
+        {
             // samx patch: over the span within the sequence, as htslib (no panic past its end).
             let subsequence = match &reference {
                 ReferenceSequence::External { sequence } => {

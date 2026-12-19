@@ -263,3 +263,9 @@ upstream (zaeleus/noodles) needs Ravi's OK. Drop this vendor copy once fixed ups
     verifies the gzip CRC32 + ISIZE trailer and rejects corrupt or overlong deflate streams (#21).
 54. `src/io/reader/records.rs`, `src/io/reader.rs`: export `visit_container_core` so callers can
     decode CRAM containers with core-only fields across worker threads (#24).
+55. `src/io/reader.rs`, `builder.rs`, `records.rs`, `query.rs`, `minimal.rs`, `container.rs`,
+    `container/block.rs`, `container/compression_header.rs`, `container/slice.rs`,
+    `container/slice/header.rs`: `Reader::set_ignore_md5` and `visit_container_with_ignore_md5` /
+    `visit_container_without_tags_ignore_md5` allow callers to skip slice reference MD5 and block
+    CRC32 verification when `--input-fmt-option ignore_md5=1` (`CRAM_OPT_IGNORE_MD5`) is set,
+    matching htslib `cram_io.c`. Default remains `false` (strict verification).
