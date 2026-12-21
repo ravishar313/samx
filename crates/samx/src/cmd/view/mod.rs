@@ -625,7 +625,8 @@ fn run_inner(argv: &[String]) -> Result<u8, Exit> {
         && (!regions.is_empty() || s.is_header_only || s.fetch_pairs)
     {
         let hdr_url = region::htsget_header_url(&s.fn_in);
-        AlignmentReader::open(&hdr_url, &ropts).or_else(|_| AlignmentReader::open(&s.fn_in, &ropts))
+        AlignmentReader::open_quiet(&hdr_url, &ropts)
+            .or_else(|_| AlignmentReader::open(&s.fn_in, &ropts))
     } else {
         AlignmentReader::open(&s.fn_in, &ropts)
     }

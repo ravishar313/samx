@@ -378,12 +378,42 @@ pub fn load_crai(path: &str, index: Option<&str>) -> io::Result<cram::crai::Inde
 /// `cram::crai::fs::read`, faster: the gzip text is inflated in one go and the six integer
 /// columns parsed by hand. Anything the fast parser does not expect goes to noodles, so errors
 /// stay the same.
+const MAX_CRAI_UNCOMPRESSED: u64 = 256 << 20;
+
+fn gunzip_crai_bounded(raw: &[u8]) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let isize_ok = raw.len() >= 18
+        && u64::from(u32::from_le_bytes(
+            raw[raw.len() - 4..].try_into().unwrap_or([0; 4]),
+        )) <= MAX_CRAI_UNCOMPRESSED;
+    if isize_ok && let Some(text) = crate::index::deflate::gunzip_whole(raw) {
+        if text.len() as u64 > MAX_CRAI_UNCOMPRESSED {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "uncompressed CRAI index exceeds maximum supported size",
+            ));
+        }
+        return Ok(text);
+    }
+    let mut text = Vec::new();
+    flate2::read::MultiGzDecoder::new(io::Cursor::new(raw))
+        .take(MAX_CRAI_UNCOMPRESSED.saturating_add(1))
+        .read_to_end(&mut text)?;
+    if text.len() as u64 > MAX_CRAI_UNCOMPRESSED {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "uncompressed CRAI index exceeds maximum supported size",
+        ));
+    }
+    Ok(text)
+}
+
 fn read_crai_from_bytes(raw: &[u8]) -> io::Result<cram::crai::Index> {
-    if let Some(index) = read_crai_fast_bytes(raw) {
+    let text = gunzip_crai_bounded(raw)?;
+    if let Some(index) = parse_crai_text(text) {
         return Ok(index);
     }
-    cram::crai::io::Reader::new(flate2::read::MultiGzDecoder::new(io::Cursor::new(raw)))
-        .read_index()
+    cram::crai::io::Reader::new(io::Cursor::new(raw)).read_index()
 }
 
 /// Whether `path` starts with the CRAM magic (`false` when it cannot be read: opening it the
@@ -402,23 +432,6 @@ fn is_cram(path: &str) -> io::Result<bool> {
         }
     }
     Ok(got == 4 && &magic == b"CRAM")
-}
-
-fn read_crai_fast_bytes(raw: &[u8]) -> Option<cram::crai::Index> {
-    use std::io::Read;
-    // One gzip member covering the whole file (as htslib writes it) inflates with libdeflate;
-    // anything else goes through flate2 as before.
-    let text = match crate::index::deflate::gunzip_whole(raw) {
-        Some(text) => text,
-        None => {
-            let mut text = Vec::new();
-            flate2::read::GzDecoder::new(raw)
-                .read_to_end(&mut text)
-                .ok()?;
-            text
-        }
-    };
-    parse_crai_text(text)
 }
 
 /// The records of an inflated `.crai`, in one pass over the bytes: lines of six tab-separated
@@ -724,6 +737,7 @@ impl IndexedReader {
                 has.into_iter().map(|x| !x).collect()
             }
             Kind::Bam { index, .. } => index.empty_refs(n),
+            Kind::Htsget => vec![false; n],
         }
     }
 
@@ -855,7 +869,7 @@ impl IndexedReader {
             None => {
                 if matches!(self.kind, Kind::Htsget) {
                     let hdr_url = htsget_header_url(&self.path);
-                    if let Ok(mut r) = AlignmentReader::open(&hdr_url, &self.opts)
+                    if let Ok(mut r) = AlignmentReader::open_quiet(&hdr_url, &self.opts)
                         && let Ok(h) = r.read_header()
                     {
                         return Ok(h);
@@ -1324,14 +1338,22 @@ impl IndexedReader {
                 Ok(true)
             }
             Kind::Htsget => {
-                for s in spans {
-                    let name = header
+                for (k, s) in spans.iter().enumerate() {
+                    let (name, ref_len) = header
                         .parsed()
                         .reference_sequences()
                         .get_index(s.tid)
-                        .map(|(n, _)| String::from_utf8_lossy(n).into_owned())
+                        .map(|(n, m)| {
+                            (
+                                String::from_utf8_lossy(n).into_owned(),
+                                usize::from(m.length()) as u64,
+                            )
+                        })
                         .ok_or_else(|| io::Error::other("bad reference id"))?;
-                    let end = (s.end < POS_MAX).then_some(s.end);
+                    if s.beg >= ref_len {
+                        continue;
+                    }
+                    let end = (s.end < POS_MAX).then_some(s.end.min(ref_len));
                     let url = htsget_region_url(&self.path, &name, Some(s.beg), end);
                     let mut r = AlignmentReader::open(&url, &self.opts)?;
                     r.set_decode_md(self.cram_md);
@@ -1343,7 +1365,12 @@ impl IndexedReader {
                         {
                             return Ok(true);
                         }
-                        if overlaps(rec, s.tid, s.beg, s.end) && !f(rec)? {
+                        if overlaps(rec, s.tid, s.beg, s.end)
+                            && !spans[..k]
+                                .iter()
+                                .any(|p| overlaps(rec, p.tid, p.beg, p.end))
+                            && !f(rec)?
+                        {
                             stopped = true;
                             return Ok(false);
                         }

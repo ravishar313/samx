@@ -345,11 +345,19 @@ pub(super) fn load_index(name: &str, nref: usize) -> Option<Index> {
                 return None;
             }
         };
+        const MAX_CRAI_UNCOMPRESSED: u64 = 256 << 20;
         let text = if raw.starts_with(&[0x1f, 0x8b]) {
             let mut out = Vec::new();
             flate2::read::MultiGzDecoder::new(&raw[..])
+                .take(MAX_CRAI_UNCOMPRESSED.saturating_add(1))
                 .read_to_end(&mut out)
                 .ok()?;
+            if out.len() as u64 > MAX_CRAI_UNCOMPRESSED {
+                eprintln!(
+                    "[E::cram_index_load] Uncompressed index exceeds size limit for '{name}'"
+                );
+                return None;
+            }
             out
         } else {
             raw

@@ -364,6 +364,23 @@ impl Seek for Unseekable {
     }
 }
 
+/// EOF check handle used when opening the secondary remote stream failed: unlike [`Unseekable`],
+/// its `seek` returns a generic error so `quickcheck` reports `QC_NO_EOF_BLOCK` instead of
+/// silently passing as "not seekable".
+struct EofOpenError(io::Error);
+
+impl Read for EofOpenError {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::other(self.0.to_string()))
+    }
+}
+
+impl Seek for EofOpenError {
+    fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
+        Err(io::Error::other(self.0.to_string()))
+    }
+}
+
 struct Check {
     verbose: u32,
     quiet: bool,
@@ -396,7 +413,7 @@ impl Check {
                     } else {
                         match samx_core::io::open_stream(path) {
                             Ok(mut eof_handle) => self.check(name, Some(input), &mut eof_handle),
-                            Err(_) => self.check(name, Some(input), &mut Unseekable),
+                            Err(e) => self.check(name, Some(input), &mut EofOpenError(e)),
                         }
                     }
                 }

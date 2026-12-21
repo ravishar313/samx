@@ -547,14 +547,31 @@ impl AlignmentReader {
     /// Open `path` (`-` for stdin) and detect its format from magic bytes.
     /// A `file##idx##index` name opens `file` (htslib `hts_open` drops the index part).
     pub fn open(path: &str, opts: &ReaderOptions) -> io::Result<Self> {
+        Self::open_inner(path, opts, true)
+    }
+
+    /// Like [`Self::open`], without emitting `[E::hts_open_format]` on failure (used for
+    /// speculative probes such as `htsget://` `class=header` before falling back).
+    pub fn open_quiet(path: &str, opts: &ReaderOptions) -> io::Result<Self> {
+        Self::open_inner(path, opts, false)
+    }
+
+    fn open_inner(path: &str, opts: &ReaderOptions, log_open: bool) -> io::Result<Self> {
         let path = path.split_once("##idx##").map_or(path, |(p, _)| p);
-        let mut input =
-            open_input(path).inspect_err(|e| crate::hts_log::open_failed_io(path, e))?;
+        let mut input = open_input(path).inspect_err(|e| {
+            if log_open {
+                crate::hts_log::open_failed_io(path, e);
+            }
+        })?;
         // A directory opens but cannot be read: `hts_hopen` is what fails.
         let head = input
             .fill_buf()
             .map_err(crate::hts_log::from_os)
-            .inspect_err(|e| crate::hts_log::open_failed_io(path, e))?;
+            .inspect_err(|e| {
+                if log_open {
+                    crate::hts_log::open_failed_io(path, e);
+                }
+            })?;
         if let Some(e) = crate::hts_log::cram_v4_open_failure(path, head) {
             crate::hts_log::take_opened_eof_state();
             return Err(e);
@@ -563,7 +580,11 @@ impl AlignmentReader {
         // The EOF verdict of this file belongs to its reader (taken there), not to whatever
         // reader is built next.
         crate::hts_log::take_opened_eof_state();
-        let mut r = r.inspect_err(|e| crate::hts_log::reference_open_failed(path, e))?;
+        let mut r = r.inspect_err(|e| {
+            if log_open {
+                crate::hts_log::reference_open_failed(path, e);
+            }
+        })?;
         r.set_name_prefix(path);
         Ok(r)
     }

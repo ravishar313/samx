@@ -277,9 +277,11 @@ fn head(fname: &str, o: &Opts, out: &mut impl Write) -> Result<(), Failure> {
     if samx_core::remote::is_url(path) {
         return match samx_core::io::open_stream(path) {
             Ok(stream) => {
-                samx_core::hts_log::set_opened_eof_remote();
+                if let Some(re) = stream.remote_eof() {
+                    samx_core::hts_log::set_opened_eof_remote(re);
+                }
                 let res = head_input(fname, Some(stream), o, out);
-                samx_core::hts_log::take_opened_eof_remote();
+                samx_core::hts_log::take_opened_eof_state();
                 res
             }
             Err(e) => {

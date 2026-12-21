@@ -651,4 +651,90 @@ mod http_tests {
             "htsget://srv/reads/1?format=BAM&referenceName=chr1%3Aalt&start=99&end=200"
         );
     }
+
+    #[test]
+    fn s3_url_style_percent_decode_and_307_host_guard() {
+        // percent_decode_once must reject signed hex like %+A or %-1.
+        assert_eq!(
+            s3::canonical_query(Some("versionId=a%2Fb&bad=%+A&bad2=%-1")),
+            "bad=%25%2BA&bad2=%25-1&versionId=a%2Fb"
+        );
+
+        // Region token check before trusting x-amz-bucket-region for re-signing.
+        assert!(is_valid_aws_region("us-east-1"));
+        assert!(is_valid_aws_region("eu-west-1"));
+        assert!(!is_valid_aws_region(""));
+        assert!(!is_valid_aws_region("evil.com/x"));
+        assert!(!is_valid_aws_region("us-east-1@evil"));
+
+        // Endpoint path prefix + AWS_S3_FORCE_PATH_STYLE=0 keeps dotted buckets path-style.
+        // SAFETY: isolated env check for s3::resolve_get.
+        unsafe {
+            std::env::set_var("AWS_ENDPOINT_URL_S3", "http://127.0.0.1:9000/pfx");
+            std::env::set_var("AWS_S3_FORCE_PATH_STYLE", "0");
+            std::env::set_var("AWS_NO_SIGN_REQUEST", "1");
+        }
+        let (virt_url, _) = s3::resolve_get("s3://plainbkt/dir/a.bam").unwrap();
+        assert_eq!(virt_url, "http://plainbkt.127.0.0.1:9000/pfx/dir/a.bam");
+        let (dotted_url, _) = s3::resolve_get("s3://my.dotted.bkt/dir/a.bam").unwrap();
+        assert_eq!(
+            dotted_url,
+            "http://127.0.0.1:9000/pfx/my.dotted.bkt/dir/a.bam"
+        );
+
+        // Non-AWS 307 redirect must NOT be followed unsigned (never returns 403 from target).
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_bg.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut s) = stream else { break };
+                let mut buf = [0u8; 4096];
+                let Ok(n) = s.read(&mut buf) else { continue };
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/");
+                if path.contains("redir_target") {
+                    let _ = s.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{addr}/redir_target\r\nContent-Length: 0\r\n\r\n"
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                }
+            }
+        });
+
+        unsafe {
+            std::env::set_var("AWS_ENDPOINT_URL_S3", format!("http://{addr}/pfx"));
+            std::env::set_var("AWS_S3_FORCE_PATH_STYLE", "1");
+        }
+        let err = RemoteReader::open("s3://testbkt/obj.bam")
+            .err()
+            .expect("307 on non-AWS endpoint must fail cleanly");
+        assert!(
+            err.to_string().contains("307"),
+            "expected HTTP 307 error, got: {err}"
+        );
+        unsafe {
+            std::env::remove_var("AWS_ENDPOINT_URL_S3");
+            std::env::remove_var("AWS_S3_FORCE_PATH_STYLE");
+            std::env::remove_var("AWS_NO_SIGN_REQUEST");
+        }
+        stop.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = handle.join();
+    }
 }

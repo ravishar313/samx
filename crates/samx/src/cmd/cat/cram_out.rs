@@ -853,7 +853,7 @@ pub fn run(infns: &[String], o: Options, mut first_stdin: Option<BufReader<Box<d
 
 fn is_cram(path: &str) -> bool {
     let mut head = [0u8; 4];
-    samx_core::io::open_file(path)
+    samx_core::io::open_stream(path)
         .and_then(|mut f| f.read_exact(&mut head))
         .is_ok()
         && &head == b"CRAM"

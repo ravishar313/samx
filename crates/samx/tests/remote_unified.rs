@@ -546,3 +546,243 @@ fn unified_remote_subcommands_match_local() {
         "expected GA4GH htsget 0-based region query, got: {reqs:?}"
     );
 }
+
+#[test]
+fn htsget_multi_region_dedup_end_clamping_fai_query_and_ref_path_order() {
+    let tmp = TempDir::new("remote_edge_cases");
+    let root = tmp.0.join("srv");
+    fs::create_dir_all(&root).unwrap();
+    let empty_env = HashMap::new();
+
+    // 400 bp reference for spanning-read & end-clamping tests.
+    let seq = "ACGT".repeat(100);
+    let ref_fa = root.join("ref.fa");
+    fs::write(&ref_fa, format!(">chr1\n{seq}\n")).unwrap();
+    run_ok(&["faidx", ref_fa.to_str().unwrap()], &empty_env);
+
+    // One 200M read spanning chr1:150-349 (overlaps both chr1:100-200 and chr1:300-400).
+    let read_seq = &seq[149..349];
+    let read_qual = "I".repeat(200);
+    let sam_path = root.join("span.sam");
+    fs::write(
+        &sam_path,
+        format!(
+            "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:400\n\
+             span1\t0\tchr1\t150\t60\t200M\t*\t0\t0\t{read_seq}\t{read_qual}\n"
+        ),
+    )
+    .unwrap();
+    let bam_path = root.join("span.bam");
+    run_ok(
+        &[
+            "view",
+            "-b",
+            "--write-index",
+            "-o",
+            bam_path.to_str().unwrap(),
+            sam_path.to_str().unwrap(),
+        ],
+        &empty_env,
+    );
+
+    // Compute MD5 of chr1 via `samx dict` and stage a remote bare-sequence file at /refs/<m5>.
+    let dict_out =
+        String::from_utf8(run_ok(&["dict", ref_fa.to_str().unwrap()], &empty_env)).unwrap();
+    let m5 = dict_out
+        .lines()
+        .find(|l| l.starts_with("@SQ\t"))
+        .unwrap()
+        .split('\t')
+        .find_map(|f| f.strip_prefix("M5:"))
+        .unwrap()
+        .to_string();
+    let refs_dir = root.join("refs");
+    fs::create_dir_all(&refs_dir).unwrap();
+    fs::write(refs_dir.join(&m5), &seq).unwrap();
+
+    // Also stage a local REF_PATH directory with the SAME valid sequence to test ordering.
+    let local_refs = tmp.0.join("local_refs");
+    fs::create_dir_all(&local_refs).unwrap();
+    fs::write(local_refs.join(&m5), &seq).unwrap();
+
+    let srv = LoggedServer::start(root.clone(), bam_path.clone());
+    let mut htsget_env = HashMap::new();
+    htsget_env.insert("HTSGET_INSECURE", "1");
+    let htsget_url = format!("htsget://{}/htsget/reads", srv.host_port);
+
+    // 1. `view -c -M` MUST deduplicate spanning reads across regions (1, matching local BAM).
+    assert_eq!(
+        String::from_utf8_lossy(&run_ok(
+            &[
+                "view",
+                "-c",
+                "-M",
+                bam_path.to_str().unwrap(),
+                "chr1:100-200",
+                "chr1:300-400"
+            ],
+            &empty_env,
+        ))
+        .trim(),
+        "1"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_ok(
+            &[
+                "view",
+                "-c",
+                "-M",
+                &htsget_url,
+                "chr1:100-200",
+                "chr1:300-400"
+            ],
+            &htsget_env,
+        ))
+        .trim(),
+        "1"
+    );
+
+    // 2. Without `-M`, `view -c` intentionally emits the spanning read once per region (2, matching local BAM).
+    assert_eq!(
+        String::from_utf8_lossy(&run_ok(
+            &[
+                "view",
+                "-c",
+                bam_path.to_str().unwrap(),
+                "chr1:100-200",
+                "chr1:300-400"
+            ],
+            &empty_env,
+        ))
+        .trim(),
+        "2"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_ok(
+            &["view", "-c", &htsget_url, "chr1:100-200", "chr1:300-400"],
+            &htsget_env,
+        ))
+        .trim(),
+        "2"
+    );
+
+    // 3. htsget `end` past `@SQ LN` (400) is clamped to `end=400`.
+    assert_eq!(
+        String::from_utf8_lossy(&run_ok(
+            &["view", "-c", &htsget_url, "chr1:150-5000"],
+            &htsget_env,
+        ))
+        .trim(),
+        "1"
+    );
+    {
+        let reqs = srv.requests.lock().unwrap();
+        assert!(
+            reqs.iter()
+                .any(|p| p == "/htsget/reads?referenceName=chr1&start=149&end=400"),
+            "expected clamped end=400 in htsget request, got: {reqs:?}"
+        );
+    }
+
+    // 4. Remote FASTA with `?query` preserves query on `.fai` lookup.
+    let fa_query_url = format!("{}/ref.fa?token=abc", srv.base);
+    assert_eq!(
+        run_ok(&["faidx", &fa_query_url, "chr1:1-8"], &empty_env),
+        b">chr1:1-8\nACGTACGT\n"
+    );
+    {
+        let reqs = srv.requests.lock().unwrap();
+        assert!(
+            reqs.iter().any(|p| p == "/ref.fa.fai?token=abc"),
+            "expected .fai?token=abc request, got: {reqs:?}"
+        );
+    }
+
+    // 5. Left-to-right REF_PATH ordering + single remote MD5 fetch during CRAM write without REF_CACHE.
+    let bam_m5 = tmp.0.join("with_m5.bam");
+    let sam_m5 = tmp.0.join("with_m5.sam");
+    fs::write(
+        &sam_m5,
+        format!(
+            "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:400\tM5:{m5}\n\
+             span1\t0\tchr1\t150\t60\t200M\t*\t0\t0\t{read_seq}\t{read_qual}\n"
+        ),
+    )
+    .unwrap();
+    run_ok(
+        &[
+            "view",
+            "-b",
+            "-o",
+            bam_m5.to_str().unwrap(),
+            sam_m5.to_str().unwrap(),
+        ],
+        &empty_env,
+    );
+
+    // 5a. Local entry first in REF_PATH: must NOT hit remote `/refs/<m5>`.
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let local_first = format!("{}/%s{sep}{}/refs/%s", local_refs.display(), srv.base);
+    let cram_local_first = tmp.0.join("local_first.cram");
+    let out = Command::new(samx())
+        .env("REF_PATH", &local_first)
+        .env_remove("REF_CACHE")
+        .args([
+            "view",
+            "-C",
+            "-o",
+            cram_local_first.to_str().unwrap(),
+            bam_m5.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "local-first REF_PATH failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let remote_hits_before = srv
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| p.starts_with("/refs/"))
+        .count();
+    assert_eq!(
+        remote_hits_before, 0,
+        "local REF_PATH entry should have satisfied lookup before remote"
+    );
+
+    // 5b. Remote entry first in REF_PATH (no REF_CACHE): hits remote `/refs/<m5>` ONCE
+    //     (reused from in-memory cache between md5_of and load).
+    let remote_first = format!("{}/refs/%s{sep}{}/%s", srv.base, local_refs.display());
+    let cram_remote_first = tmp.0.join("remote_first.cram");
+    let out = Command::new(samx())
+        .env("REF_PATH", &remote_first)
+        .env_remove("REF_CACHE")
+        .args([
+            "view",
+            "-C",
+            "-o",
+            cram_remote_first.to_str().unwrap(),
+            bam_m5.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "remote-first REF_PATH failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let remote_hits_after = srv
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| p.starts_with("/refs/"))
+        .count();
+    assert_eq!(
+        remote_hits_after, 1,
+        "remote-first REF_PATH should fetch /refs/<m5> exactly once, got {remote_hits_after}"
+    );
+}

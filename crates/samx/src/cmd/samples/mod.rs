@@ -271,11 +271,14 @@ fn crai_loads(path: &str, nref: usize) -> bool {
 }
 
 fn crai_loads_bytes(raw: &[u8], nref: usize) -> bool {
+    const MAX_CRAI_UNCOMPRESSED: u64 = 256 << 20;
     let text = if raw.starts_with(&[0x1f, 0x8b]) {
         let mut out = Vec::new();
         if flate2::read::MultiGzDecoder::new(raw)
+            .take(MAX_CRAI_UNCOMPRESSED.saturating_add(1))
             .read_to_end(&mut out)
             .is_err()
+            || out.len() as u64 > MAX_CRAI_UNCOMPRESSED
         {
             return false;
         }

@@ -59,13 +59,15 @@ impl Source {
         let eof;
         let is_remote = samx_core::remote::is_url(path);
         let stream: Box<dyn Read> = if path == "-" {
-            eof = samx_core::hts_log::check_eof_path(path);
+            eof =
+                samx_core::hts_log::check_eof_path(path).map(samx_core::hts_log::OpenedEof::Local);
             Box::new(io::stdin())
         } else if is_remote {
-            eof = None;
-            Box::new(samx_core::io::open_stream(path).inspect_err(|e| {
+            let s = samx_core::io::open_stream(path).inspect_err(|e| {
                 samx_core::hts_log::open_failed_io(path, e);
-            })?)
+            })?;
+            eof = s.remote_eof().map(samx_core::hts_log::OpenedEof::Remote);
+            Box::new(s)
         } else {
             let mut f = samx_core::io::open_file(path).inspect_err(|e| {
                 samx_core::hts_log::open_failed_io(path, e);
@@ -75,7 +77,7 @@ impl Source {
                 samx_core::hts_log::open_failed_io(path, &e);
                 return Err(e);
             }
-            eof = samx_core::hts_log::check_eof(&mut f);
+            eof = samx_core::hts_log::check_eof(&mut f).map(samx_core::hts_log::OpenedEof::Local);
             Box::new(f)
         };
         let mut br = BufReader::with_capacity(1 << 16, stream);
@@ -87,13 +89,9 @@ impl Source {
             minimal: false,
             shared_reference: false,
         };
-        samx_core::hts_log::set_opened_eof(eof);
-        if is_remote {
-            samx_core::hts_log::set_opened_eof_remote();
-        }
+        samx_core::hts_log::set_opened_eof_state(eof);
         let reader = AlignmentReader::from_reader(Box::new(br), &opts);
-        samx_core::hts_log::take_opened_eof();
-        samx_core::hts_log::take_opened_eof_remote();
+        samx_core::hts_log::take_opened_eof_state();
         let mut reader =
             reader.inspect_err(|e| samx_core::hts_log::reference_open_failed(path, e))?;
         if reader.format() == Format::Cram {
