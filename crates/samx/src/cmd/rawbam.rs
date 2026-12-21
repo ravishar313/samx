@@ -131,12 +131,18 @@ pub fn cigar_ops(rec: &[u8]) -> Vec<u32> {
 /// `ops.len() > 65535` stores the 2-op `<l_seq>S<rlen>N` inline placeholder plus a trailing
 /// `CG:B,I` tag.
 pub fn set_cigar(rec: &mut Vec<u8>, ops: &[u32]) {
-    // Strip any existing CG:B,I tag before rewriting inline CIGAR.
-    if let Some(s) = find(rec, b"CG")
-        && s >= 2
-        && let Some(e) = skip_aux(rec, s)
-    {
-        rec.drain(s - 2..e);
+    // Strip only a long-CIGAR backing tag (`CG:B,I` or `CG:B,i`) using a non-logging lookup so a
+    // stray non-array `CG` tag is preserved and aux warnings are not emitted from a setter.
+    let aoff = aux_off(rec);
+    if let Ok(Some(rel)) = aux_get(&rec[aoff..], *b"CG") {
+        let s = aoff + rel;
+        if s >= 2
+            && rec.get(s) == Some(&b'B')
+            && matches!(rec.get(s + 1), Some(b'I' | b'i'))
+            && let Some(e) = skip_aux(rec, s)
+        {
+            rec.drain(s - 2..e);
+        }
     }
     let s = cigar_off(rec);
     let e = s + 4 * rec.n_cigar();

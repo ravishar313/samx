@@ -598,13 +598,19 @@ impl Adapter {
         if !is_valid_m5(m5) {
             return None;
         }
-        let want = m5.to_ascii_lowercase();
+        // Try verbatim M5 first (matching htslib-populated caches on case-sensitive filesystems),
+        // then lowercase if the header carried uppercase hex.
+        let lower = m5.to_ascii_lowercase();
+        let candidates: [&str; 2] = [m5, &lower];
+        let count = if lower == m5 { 1 } else { 2 };
         if let Some(cache) = self.ref_cache.as_ref().and_then(|c| c.to_str())
             && !cache.is_empty()
         {
-            let p = expand_path(&want, cache, usize::MAX);
-            if let Some(v) = f(Path::new(&p)) {
-                return Some(v);
+            for &key in &candidates[..count] {
+                let p = expand_path(key, cache, usize::MAX);
+                if let Some(v) = f(Path::new(&p)) {
+                    return Some(v);
+                }
             }
         }
         let path = match &self.ref_path {
@@ -615,9 +621,11 @@ impl Adapter {
             if dir.starts_with("URL=") || dir.contains("://") {
                 continue;
             }
-            let p = expand_path(&want, &dir, usize::MAX);
-            if let Some(v) = f(Path::new(&p)) {
-                return Some(v);
+            for &key in &candidates[..count] {
+                let p = expand_path(key, &dir, usize::MAX);
+                if let Some(v) = f(Path::new(&p)) {
+                    return Some(v);
+                }
             }
         }
         None

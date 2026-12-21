@@ -324,7 +324,12 @@ impl StatReader {
         ahead_failure: Option<i32>,
         filter: Option<&str>,
     ) -> Result<Self, OpenError> {
-        let eof = crate::hts_log::take_opened_eof();
+        let opened_eof = crate::hts_log::take_opened_eof_state();
+        let (eof, remote_eof) = match &opened_eof {
+            Some(crate::hts_log::OpenedEof::Local(b)) => (Some(*b), None),
+            Some(crate::hts_log::OpenedEof::Remote(re)) => (None, Some(re.clone())),
+            None => (None, None),
+        };
         let head = input.fill_buf().map_err(OpenError::Open)?;
         if head.is_empty() {
             // htslib: `sam_hdr_read` fails on an empty file or stream.
@@ -336,6 +341,7 @@ impl StatReader {
                 Ok(Some((pos, first))) => {
                     let mut scanner = Box::new(BamScanner::new(input, pos, first, threads));
                     scanner.set_mt(header_pool);
+                    scanner.set_remote_eof(remote_eof);
                     if eof == Some(false) {
                         crate::hts_log::bam_hdr_read_eof_warning();
                     }
@@ -376,11 +382,13 @@ impl StatReader {
                 // BGZF SAM (or a stream that fails on its first block, which the generic
                 // reader reports): hand it the stream from the start.
                 Ok(None) | Err(_) => {
+                    crate::hts_log::set_opened_eof_state(opened_eof);
                     let chained: Box<dyn BufRead> = Box::new(io::Cursor::new(raw).chain(input));
                     return Self::other(chained, threads, minimal, reference, filter);
                 }
             }
         }
+        crate::hts_log::set_opened_eof_state(opened_eof);
         Self::other(input, threads, minimal, reference, filter)
     }
 

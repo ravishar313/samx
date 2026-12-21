@@ -263,29 +263,179 @@ fn remote_truncated_bgzf_at_block_boundary_fails_instead_of_silent_eof() {
             .unwrap()
             .success()
     );
-    let bytes = std::fs::read(&bam).unwrap();
-    assert!(bytes.len() > 28);
+    let full = std::fs::read(&bam).unwrap();
+    assert!(full.len() > 28);
     // Strip the trailing 28-byte BGZF EOF marker cleanly on a block boundary.
-    let trunc = dir.join("trunc.bam");
-    std::fs::write(&trunc, &bytes[..bytes.len() - 28]).unwrap();
+    let no_eof = full[..full.len() - 28].to_vec();
+    let no_eof_path = dir.join("no_eof.bam");
+    std::fs::write(&no_eof_path, &no_eof).unwrap();
 
-    let srv = start_file_server(dir.clone());
-    let trunc_url = format!("{}/trunc.bam", srv.base_url);
+    // Custom server supporting 3 distinct remote regimes:
+    //   /no_eof.bam        -> complete 206/200 with Content-Range/Content-Length (warn + exit 0)
+    //   /chunked_trunc.bam -> HTTP/1.1 chunked without Content-Length (exit 1; warn+0 with opt-out)
+    //   /short_body.bam    -> HTTP/1.1 200 promising full.len() but closing after no_eof.len() (always exit 1)
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let no_eof_bg = no_eof.clone();
+    let full_len = full.len();
+    let srv_handle = thread::spawn(move || {
+        while !stop_bg.load(Ordering::SeqCst) {
+            let mut s = match listener.accept() {
+                Ok((s, _)) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let _ = s.set_nonblocking(false);
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut buf = [0u8; 4096];
+            let Ok(n) = s.read(&mut buf) else { continue };
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("/");
+            match path {
+                "/no_eof.bam" => {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        no_eof_bg.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(&no_eof_bg);
+                }
+                "/chunked_trunc.bam" => {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+                        no_eof_bg.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(&no_eof_bg);
+                    let _ = s.write_all(b"\r\n0\r\n\r\n");
+                }
+                "/short_body.bam" => {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {full_len}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(&no_eof_bg);
+                }
+                _ => {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        }
+    });
 
+    let base = format!("http://{addr}");
+    let chunked_url = format!("{base}/chunked_trunc.bam");
+    let no_eof_url = format!("{base}/no_eof.bam");
+    let short_url = format!("{base}/short_body.bam");
+
+    // 1. Unknown-length chunked stream truncated at a BGZF block boundary must fail by default
+    //    (including flagstat and idxstats via BamScanner).
     for args in [
-        vec!["view", "-@", "0", &trunc_url],
-        vec!["view", "-@", "2", &trunc_url],
-        vec!["sort", "-@", "0", "-O", "sam", &trunc_url],
-        vec!["depth", "-@", "0", &trunc_url],
-        vec!["mpileup", &trunc_url],
+        vec!["view", "-@", "0", &chunked_url],
+        vec!["view", "-@", "2", &chunked_url],
+        vec!["flagstat", "-@", "0", &chunked_url],
+        vec!["flagstat", "-@", "2", &chunked_url],
+        vec!["idxstats", "-@", "0", &chunked_url],
+        vec!["sort", "-@", "0", "-O", "sam", &chunked_url],
+        vec!["depth", "-@", "0", &chunked_url],
+        vec!["mpileup", &chunked_url],
     ] {
-        let out = Command::new(samx_bin()).args(&args).output().unwrap();
+        let out = Command::new(samx_bin())
+            .env_remove("SAMX_ALLOW_MISSING_EOF")
+            .args(&args)
+            .output()
+            .unwrap();
         assert!(
             !out.status.success(),
-            "command {args:?} unexpectedly succeeded on truncated remote BAM"
+            "command {args:?} unexpectedly succeeded on chunked truncated remote BAM"
         );
     }
 
+    // 2. With SAMX_ALLOW_MISSING_EOF=1, chunked EOF-less stream warns and exits 0.
+    for args in [
+        vec!["view", "-c", &chunked_url],
+        vec!["flagstat", "-@", "0", &chunked_url],
+        vec!["flagstat", "-@", "2", &chunked_url],
+        vec!["idxstats", &chunked_url],
+    ] {
+        let out = Command::new(samx_bin())
+            .env("SAMX_ALLOW_MISSING_EOF", "1")
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "command {args:?} failed with SAMX_ALLOW_MISSING_EOF=1: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("EOF marker is absent"),
+            "expected EOF warning for {args:?}, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 3. Complete known-length remote object without EOF block warns and exits 0 (matching local/htslib).
+    for args in [
+        vec!["view", "-c", &no_eof_url],
+        vec!["flagstat", "-@", "0", &no_eof_url],
+        vec!["flagstat", "-@", "2", &no_eof_url],
+        vec!["idxstats", &no_eof_url],
+    ] {
+        let out = Command::new(samx_bin())
+            .env_remove("SAMX_ALLOW_MISSING_EOF")
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "command {args:?} failed on complete known-length EOF-less BAM: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("EOF marker is absent"),
+            "expected EOF warning for {args:?}, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 4. Short body (fewer bytes than Content-Length promised) MUST ALWAYS fail, even with opt-out.
+    for args in [
+        vec!["view", "-c", &short_url],
+        vec!["flagstat", "-@", "0", &short_url],
+        vec!["flagstat", "-@", "2", &short_url],
+        vec!["idxstats", &short_url],
+    ] {
+        let out = Command::new(samx_bin())
+            .env("SAMX_ALLOW_MISSING_EOF", "1")
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "command {args:?} unexpectedly succeeded on short Content-Length body"
+        );
+    }
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = srv_handle.join();
     let _ = std::fs::remove_dir_all(&dir);
 }
 

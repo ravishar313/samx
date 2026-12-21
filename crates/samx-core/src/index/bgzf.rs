@@ -871,12 +871,19 @@ pub struct Reader<R> {
     pipeline: Option<Pipeline<R>>,
     /// `bgzf_check_EOF` of the file this was opened from (`Some(false)`: no EOF block).
     eof: Option<bool>,
-    /// Require an empty BGZF EOF block when reaching end-of-stream (set for remote streams).
-    require_eof_at_end: bool,
+    /// Remote stream EOF verifier (checked when reaching physical end-of-stream).
+    remote_eof: Option<crate::hts_log::RemoteEof>,
+    /// Whether the remote EOF check has already run at physical end-of-stream.
+    remote_eof_checked: bool,
 }
 
 impl<R: Read> Reader<R> {
     pub fn new(inner: R) -> Self {
+        let (eof, remote_eof) = match crate::hts_log::take_opened_eof_state() {
+            Some(crate::hts_log::OpenedEof::Local(b)) => (Some(b), None),
+            Some(crate::hts_log::OpenedEof::Remote(re)) => (None, Some(re)),
+            None => (None, None),
+        };
         Self {
             inner: Some(inner),
             htell: 0,
@@ -889,8 +896,24 @@ impl<R: Read> Reader<R> {
             last_block_eof: false,
             upos: 0,
             pipeline: None,
-            eof: crate::hts_log::take_opened_eof(),
-            require_eof_at_end: crate::hts_log::take_opened_eof_remote(),
+            eof,
+            remote_eof,
+            remote_eof_checked: false,
+        }
+    }
+
+    /// Explicitly set the local or remote EOF state on this reader.
+    pub fn set_opened_eof(&mut self, state: Option<crate::hts_log::OpenedEof>) {
+        match state {
+            Some(crate::hts_log::OpenedEof::Local(b)) => {
+                self.eof = Some(b);
+                self.remote_eof = None;
+            }
+            Some(crate::hts_log::OpenedEof::Remote(re)) => {
+                self.eof = None;
+                self.remote_eof = Some(re);
+            }
+            None => {}
         }
     }
 
@@ -967,15 +990,6 @@ impl<R: Read> Reader<R> {
         (self.block_address << 16) | (self.block_offset as u64 & 0xffff)
     }
 
-    /// Stop any background read-ahead thread so the underlying reader is no longer accessed.
-    pub fn stop_read_thread(&mut self) {
-        if let Some(p) = self.pipeline.as_mut()
-            && let Some(inner) = p.stop_reader()
-        {
-            self.inner = Some(inner);
-        }
-    }
-
     /// `bgzf_read_block`: load the next non-empty block; at EOF `block_length` becomes 0 and the
     /// address is left alone.
     fn read_block(&mut self) -> io::Result<()> {
@@ -985,11 +999,13 @@ impl<R: Read> Reader<R> {
                     Item::Eof => {
                         self.block_offset = 0;
                         self.block_length = 0;
-                        if self.require_eof_at_end && self.htell > 0 && !self.last_block_eof {
-                            return Err(io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                "[E::bgzf_read] Remote BGZF stream is truncated (EOF marker absent)",
-                            ));
+                        if !self.remote_eof_checked
+                            && self.htell > 0
+                            && !self.last_block_eof
+                            && let Some(re) = self.remote_eof.as_ref()
+                        {
+                            self.remote_eof_checked = true;
+                            crate::hts_log::check_remote_missing_eof(re, false)?;
                         }
                         return Ok(());
                     }
@@ -1025,11 +1041,13 @@ impl<R: Read> Reader<R> {
             if block_length == 0 {
                 self.block_offset = 0;
                 self.block_length = 0;
-                if self.require_eof_at_end && self.htell > 0 && !self.last_block_eof {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "[E::bgzf_read] Remote BGZF stream is truncated (EOF marker absent)",
-                    ));
+                if !self.remote_eof_checked
+                    && self.htell > 0
+                    && !self.last_block_eof
+                    && let Some(re) = self.remote_eof.as_ref()
+                {
+                    self.remote_eof_checked = true;
+                    crate::hts_log::check_remote_missing_eof(re, false)?;
                 }
                 return Ok(());
             }

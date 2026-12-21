@@ -384,10 +384,6 @@ pub(super) fn try_run(
     if !seekable {
         return Ok(None);
     }
-    // Stop `reader`'s background BGZF read-ahead thread now that reuse-blocks is taking over.
-    if let Some(bgzf) = reader.bam_stream() {
-        bgzf.stop_read_thread();
-    }
 
     let threads = s.ga.threads().max(0) as usize;
     let path = s.fn_out.as_deref();

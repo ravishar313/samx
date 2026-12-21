@@ -323,6 +323,76 @@ fn fetch_url_with_retry(
     }
 }
 
+/// Stream wrapper that enforces an exact `Content-Length` / `Content-Range` byte count,
+/// returning `UnexpectedEof` on premature EOF and `InvalidData` on oversized bodies.
+#[cfg(feature = "remote")]
+pub(super) struct ExactLengthReader<R> {
+    pub(super) inner: R,
+    pub(super) expected: u64,
+    pub(super) read: u64,
+    pub(super) url: String,
+    pub(super) kind: &'static str,
+}
+
+#[cfg(feature = "remote")]
+impl<R: Read> Read for ExactLengthReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let n = self.inner.read(buf)?;
+        if n == 0 {
+            if self.read < self.expected {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "truncated {} (got {} of {} bytes) for {}",
+                        self.kind, self.read, self.expected, self.url
+                    ),
+                ));
+            }
+            return Ok(0);
+        }
+        self.read += n as u64;
+        if self.read > self.expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "oversized {} (exceeded {} bytes) for {}",
+                    self.kind, self.expected, self.url
+                ),
+            ));
+        }
+        Ok(n)
+    }
+}
+
+/// Normalize an HTTP `ETag` for equality comparison by trimming whitespace and stripping the
+/// `W/` weak-validator prefix.
+#[cfg(feature = "remote")]
+fn normalize_etag(tag: &str) -> &str {
+    let t = tag.trim();
+    t.strip_prefix("W/")
+        .or_else(|| t.strip_prefix("w/"))
+        .unwrap_or(t)
+        .trim()
+}
+
+/// Whether `url` is an `htsget://` `class=header` request (which per GA4GH htsget is not required
+/// to carry a trailing EOF marker).
+#[cfg(feature = "remote")]
+fn is_htsget_header_url(url: &str) -> bool {
+    let Some((_, query)) = url
+        .strip_prefix("htsget://")
+        .and_then(|u| u.split_once('?'))
+    else {
+        return false;
+    };
+    query
+        .split('&')
+        .any(|kv| kv.eq_ignore_ascii_case("class=header"))
+}
+
 /// Download an entire remote URL into memory, failing if it exceeds `max_bytes`.
 #[cfg(feature = "remote")]
 pub fn read_bytes(url: &str, max_bytes: u64) -> io::Result<Vec<u8>> {
@@ -344,11 +414,36 @@ pub fn read_bytes(url: &str, max_bytes: u64) -> io::Result<Vec<u8>> {
     if code != 200 {
         return Err(status_error(url, code));
     }
+    let content_len = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok());
+    if let Some(cl) = content_len
+        && cl > max_bytes
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("remote resource exceeds maximum size ({max_bytes} bytes): {url}"),
+        ));
+    }
     let mut out = Vec::new();
-    resp.into_body()
-        .into_reader()
+    let reader = resp.into_body().into_reader();
+    if let Some(expected) = content_len {
+        ExactLengthReader {
+            inner: reader,
+            expected,
+            read: 0,
+            url: url.to_string(),
+            kind: "HTTP 200 body",
+        }
         .take(max_bytes.saturating_add(1))
         .read_to_end(&mut out)?;
+    } else {
+        reader
+            .take(max_bytes.saturating_add(1))
+            .read_to_end(&mut out)?;
+    }
     if out.len() as u64 > max_bytes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -387,6 +482,7 @@ pub struct RemoteReader {
     buf_start: u64,
     seq_window: usize,
     stream: Option<Mutex<Box<dyn Read + Send + 'static>>>,
+    eof_state: crate::hts_log::RemoteEof,
 }
 
 #[cfg(feature = "remote")]
@@ -403,6 +499,7 @@ impl RemoteReader {
             ));
         }
         if url.starts_with("htsget://") {
+            let eof_state = crate::hts_log::RemoteEof::new(is_htsget_header_url(&url));
             let stream = htsget::open_stream(&url)?;
             return Ok(Self {
                 url,
@@ -414,6 +511,7 @@ impl RemoteReader {
                 buf_start: 0,
                 seq_window: MIN_WINDOW,
                 stream: Some(Mutex::new(Box::new(stream))),
+                eof_state,
             });
         }
         let mut r = Self {
@@ -426,9 +524,15 @@ impl RemoteReader {
             buf_start: 0,
             seq_window: MIN_WINDOW,
             stream: None,
+            eof_state: crate::hts_log::RemoteEof::new(false),
         };
         r.fetch_range(0)?;
         Ok(r)
+    }
+
+    /// Shared end-of-stream length-verification handle for BGZF/CRAM EOF checking.
+    pub fn remote_eof(&self) -> crate::hts_log::RemoteEof {
+        self.eof_state.clone()
     }
 
     /// Open `url` lazily without a network call (used only in tests or when callers probe `len` first).
@@ -445,6 +549,7 @@ impl RemoteReader {
             buf_start: 0,
             seq_window: MIN_WINDOW,
             stream: None,
+            eof_state: crate::hts_log::RemoteEof::new(false),
         })
     }
 
@@ -462,8 +567,9 @@ impl RemoteReader {
                 ));
             }
             self.len = Some(t);
+            self.eof_state.mark_length_verified();
         }
-        if let Some(tag) = etag.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(tag) = etag.map(normalize_etag).filter(|s| !s.is_empty()) {
             if let Some(prev) = self.etag.as_deref()
                 && prev != tag
             {
@@ -510,6 +616,7 @@ impl RemoteReader {
                     )
                 })?;
                 self.len = Some(len);
+                self.eof_state.mark_length_verified();
                 // Keep the 1 fetched byte if we didn't have a buffer yet.
                 if self.buf.is_empty() && len > 0 {
                     let mut b = Vec::with_capacity(1);
@@ -523,6 +630,9 @@ impl RemoteReader {
                 self.probed = true;
                 let len = total.unwrap_or(0);
                 self.len = Some(len);
+                if total.is_some() {
+                    self.eof_state.mark_length_verified();
+                }
                 Ok(len)
             }
             200 => {
@@ -609,15 +719,41 @@ impl RemoteReader {
                 } else {
                     content_len
                 };
-                let max_read = expected
-                    .unwrap_or(self.seq_window as u64)
-                    .min(self.seq_window as u64);
-                let mut tmp = Vec::with_capacity(max_read.min(MAX_WINDOW as u64) as usize);
-                resp.into_body()
-                    .into_reader()
-                    .take(max_read.saturating_add(1))
-                    .read_to_end(&mut tmp)?;
                 if let Some(exp) = expected {
+                    if exp == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            format!("empty HTTP 206 body at offset {offset} for {}", self.url),
+                        ));
+                    }
+                    if exp > self.seq_window as u64 {
+                        // Server honored start offset but returned a larger span than requested:
+                        // keep the first `seq_window` verified bytes and discard the tail.
+                        let want = self.seq_window;
+                        let mut tmp = Vec::with_capacity(want);
+                        resp.into_body()
+                            .into_reader()
+                            .take(want as u64)
+                            .read_to_end(&mut tmp)?;
+                        if tmp.len() < want {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                format!(
+                                    "truncated HTTP 206 body (got {} of {exp} bytes) for {}",
+                                    tmp.len(),
+                                    self.url
+                                ),
+                            ));
+                        }
+                        self.buf = tmp;
+                        self.buf_start = offset;
+                        return Ok(());
+                    }
+                    let mut tmp = Vec::with_capacity(exp.min(MAX_WINDOW as u64) as usize);
+                    resp.into_body()
+                        .into_reader()
+                        .take(exp.saturating_add(1))
+                        .read_to_end(&mut tmp)?;
                     if (tmp.len() as u64) < exp {
                         return Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
@@ -637,23 +773,25 @@ impl RemoteReader {
                             ),
                         ));
                     }
-                } else if tmp.is_empty() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        format!("empty HTTP 206 body at offset {offset} for {}", self.url),
-                    ));
-                } else if tmp.len() > self.seq_window {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "HTTP 206 body exceeded requested range window ({} bytes) for {}",
-                            self.seq_window, self.url
-                        ),
-                    ));
+                    self.buf = tmp;
+                    self.buf_start = offset;
+                    Ok(())
+                } else {
+                    let mut tmp = Vec::with_capacity(self.seq_window.min(MAX_WINDOW));
+                    resp.into_body()
+                        .into_reader()
+                        .take(self.seq_window as u64)
+                        .read_to_end(&mut tmp)?;
+                    if tmp.is_empty() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            format!("empty HTTP 206 body at offset {offset} for {}", self.url),
+                        ));
+                    }
+                    self.buf = tmp;
+                    self.buf_start = offset;
+                    Ok(())
                 }
-                self.buf = tmp;
-                self.buf_start = offset;
-                Ok(())
             }
             200 => {
                 self.probed = true;
@@ -661,7 +799,20 @@ impl RemoteReader {
                 if offset == 0 {
                     self.buf.clear();
                     self.buf_start = 0;
-                    self.stream = Some(Mutex::new(Box::new(resp.into_body().into_reader())));
+                    let reader = resp.into_body().into_reader();
+                    let boxed: Box<dyn Read + Send + 'static> = if let Some(expected) = content_len
+                    {
+                        Box::new(ExactLengthReader {
+                            inner: reader,
+                            expected,
+                            read: 0,
+                            url: self.url.clone(),
+                            kind: "HTTP 200 body",
+                        })
+                    } else {
+                        Box::new(reader)
+                    };
+                    self.stream = Some(Mutex::new(boxed));
                     Ok(())
                 } else {
                     Err(io::Error::new(
@@ -684,8 +835,19 @@ impl RemoteReader {
                     ));
                 }
                 self.verify_consistency(total, etag.as_deref())?;
+                if let Some(len) = self.len
+                    && offset < len
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "unexpected HTTP 416 at offset {offset} (resource length {len}) for {}",
+                            self.url
+                        ),
+                    ));
+                }
                 if self.len.is_none() {
-                    self.len = Some(total.unwrap_or(offset));
+                    self.len = Some(offset);
                 }
                 self.buf.clear();
                 self.buf_start = offset;
@@ -702,11 +864,6 @@ impl Read for RemoteReader {
         if out.is_empty() {
             return Ok(0);
         }
-        if let Some(len) = self.len
-            && self.pos >= len
-        {
-            return Ok(0);
-        }
         if let Some(stream) = self.stream.as_mut() {
             let n = stream
                 .get_mut()
@@ -714,6 +871,11 @@ impl Read for RemoteReader {
                 .read(out)?;
             self.pos += n as u64;
             return Ok(n);
+        }
+        if let Some(len) = self.len
+            && self.pos >= len
+        {
+            return Ok(0);
         }
         let buf_end = self.buf_start.saturating_add(self.buf.len() as u64);
         if self.pos < self.buf_start || self.pos >= buf_end {

@@ -2,7 +2,6 @@
 //! commands. Every function here prints exactly the `[E::func]` / `[W::func]` line htslib 1.25
 //! prints (stderr, one line each) so the commands only have to call them in htslib's order.
 
-use std::cell::Cell;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -431,36 +430,123 @@ fn check_eof_stdin() -> Option<bool> {
     None
 }
 
+/// Shared state handed from a remote stream (`RemoteReader`) to a BGZF/CRAM reader so it knows
+/// at physical end-of-stream whether the transport verified the total byte length.
+#[derive(Clone, Debug)]
+pub struct RemoteEof {
+    length_verified: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    exempt: bool,
+}
+
+impl RemoteEof {
+    pub fn new(exempt: bool) -> Self {
+        Self {
+            length_verified: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            exempt,
+        }
+    }
+
+    pub fn mark_length_verified(&self) {
+        self.length_verified
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn is_length_verified(&self) -> bool {
+        self.length_verified
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn is_exempt(&self) -> bool {
+        self.exempt
+    }
+}
+
+/// The EOF check context handed from an open call to the BGZF/CRAM reader built from it.
+#[derive(Clone, Debug)]
+pub enum OpenedEof {
+    /// Local file `bgzf_check_EOF` verdict (`false`: no EOF block).
+    Local(bool),
+    /// Remote stream end-of-stream EOF verifier.
+    Remote(RemoteEof),
+}
+
 thread_local! {
-    /// The EOF verdict of the input opened last on this thread, handed to the BGZF reader built
-    /// from it.
-    static OPENED_EOF: Cell<Option<bool>> = const { Cell::new(None) };
-    /// Whether the input opened last on this thread is a remote stream whose BGZF reader must
-    /// verify the trailing EOF marker when it reaches end-of-stream.
-    static OPENED_EOF_REMOTE: Cell<bool> = const { Cell::new(false) };
+    /// The EOF context of the input opened last on this thread, handed to the BGZF/CRAM reader
+    /// built from it.
+    static OPENED_EOF: std::cell::RefCell<Option<OpenedEof>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Record the EOF verdict of the input just opened.
+/// Whether `SAMX_ALLOW_MISSING_EOF` permits an unknown-length remote stream to end without a
+/// trailing BGZF/CRAM EOF marker (downgrading the error to htslib's warning).
+pub fn allow_missing_eof() -> bool {
+    std::env::var("SAMX_ALLOW_MISSING_EOF")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+}
+
+/// Handle a remote stream that reached physical EOF without a trailing BGZF/CRAM EOF marker.
+///
+/// - Exempt streams (e.g. `htsget://` `class=header`): neither warn nor fail.
+/// - Transport-verified length (`Content-Length` / `Content-Range` total): warn + exit 0,
+///   matching local files and htslib (short bodies already failed in the transport layer).
+/// - Unknown length (chunked HTTP or `htsget://` body concatenation): error unless
+///   `SAMX_ALLOW_MISSING_EOF=1` is set (which downgrades to the warning).
+pub fn check_remote_missing_eof(re: &RemoteEof, is_cram: bool) -> io::Result<()> {
+    if re.is_exempt() {
+        return Ok(());
+    }
+    if re.is_length_verified() || allow_missing_eof() {
+        if is_cram {
+            eprintln!("[W::hts_close] EOF marker is absent. The input is probably truncated");
+        } else {
+            bam_hdr_read_eof_warning();
+        }
+        return Ok(());
+    }
+    if is_cram {
+        Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "[E::cram_read] Remote CRAM stream has unknown length and no trailing EOF container (possibly truncated); set SAMX_ALLOW_MISSING_EOF=1 to allow",
+        ))
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "[E::bgzf_read] Remote BGZF stream has unknown length and no trailing EOF block (possibly truncated); set SAMX_ALLOW_MISSING_EOF=1 to allow",
+        ))
+    }
+}
+
+/// Record the local EOF verdict of the input just opened.
 pub fn set_opened_eof(v: Option<bool>) {
-    OPENED_EOF.with(|c| c.set(v));
-    OPENED_EOF_REMOTE.with(|c| c.set(false));
+    OPENED_EOF.with(|c| *c.borrow_mut() = v.map(OpenedEof::Local));
 }
 
-/// Mark the input just opened as a remote stream that must verify the BGZF EOF marker at stream
-/// end (avoids an extra suffix-Range HTTP round trip on open while rejecting silent truncation).
-pub fn set_opened_eof_remote() {
-    OPENED_EOF.with(|c| c.set(None));
-    OPENED_EOF_REMOTE.with(|c| c.set(true));
+/// Record the remote EOF verifier of the input just opened.
+pub fn set_opened_eof_remote(r: RemoteEof) {
+    OPENED_EOF.with(|c| *c.borrow_mut() = Some(OpenedEof::Remote(r)));
 }
 
-/// The verdict recorded by the last open (once: a second call gets `None`).
+/// Save/restore helper for the full thread-local EOF state.
+pub fn set_opened_eof_state(state: Option<OpenedEof>) {
+    OPENED_EOF.with(|c| *c.borrow_mut() = state);
+}
+
+/// Take the full thread-local EOF state recorded by the last open (once).
+pub fn take_opened_eof_state() -> Option<OpenedEof> {
+    OPENED_EOF.with(|c| c.borrow_mut().take())
+}
+
+/// The local EOF verdict recorded by the last open (once: a second call gets `None`).
 pub fn take_opened_eof() -> Option<bool> {
-    OPENED_EOF.with(|c| c.take())
-}
-
-/// Whether the last open requested end-of-stream BGZF EOF verification (once).
-pub fn take_opened_eof_remote() -> bool {
-    OPENED_EOF_REMOTE.with(|c| c.replace(false))
+    match take_opened_eof_state() {
+        Some(OpenedEof::Local(b)) => Some(b),
+        _ => None,
+    }
 }
 
 /// `bam_hdr_read`'s warning when the BAM has no EOF block.
@@ -533,9 +619,9 @@ pub fn warn_if_index_older(path: &str, idx: &Path) {
 /// own lines first), and sets `EINVAL` for an unknown magic number; any later short read leaves
 /// `errno` as the search for the index left it, `ENOENT`.
 pub fn idx_load_failed(idx: &Path) {
-    let saved = take_opened_eof();
+    let saved = take_opened_eof_state();
     let errno = idx_errno(idx);
-    set_opened_eof(saved);
+    set_opened_eof_state(saved);
     error(
         "hts_idx_load3",
         format_args!(
@@ -639,9 +725,9 @@ pub fn pool() -> bool {
 /// The BGZF lines htslib logs while `idx_read` opens `idx` (a damaged gzip index), without the
 /// `hts_idx_load3` line some callers do not reach.
 pub fn idx_read_lines(idx: &Path) {
-    let saved = take_opened_eof();
+    let saved = take_opened_eof_state();
     let _ = idx_errno(idx);
-    set_opened_eof(saved);
+    set_opened_eof_state(saved);
 }
 
 /// What htslib logs when the index of `path` cannot be loaded (`idx_find_and_load`): why none
