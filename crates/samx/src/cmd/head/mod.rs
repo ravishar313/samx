@@ -273,6 +273,25 @@ const THREADS_MIN_RECORDS: u64 = 5000;
 
 /// Open failures are reported here; header and record failures by the caller.
 fn head(fname: &str, o: &Opts, out: &mut impl Write) -> Result<(), Failure> {
+    let path = fname.split_once("##idx##").map_or(fname, |(p, _)| p);
+    if samx_core::remote::is_url(path) {
+        return match samx_core::io::open_stream(path) {
+            Ok(stream) => {
+                if let Some(re) = stream.remote_eof() {
+                    samx_core::hts_log::set_opened_eof_remote(re);
+                }
+                let res = head_input(fname, Some(stream), o, out);
+                samx_core::hts_log::take_opened_eof_state();
+                res
+            }
+            Err(e) => {
+                samx_core::hts_log::open_failed_io(path, &e);
+                let why = samx_core::hts_log::errno_text(&e);
+                eprintln!("samtools head: failed to open \"{fname}\" for reading: {why}");
+                Err(Failure::Opened)
+            }
+        };
+    }
     let opened = quickcheck::hopen(fname).and_then(|f| {
         // A directory opens; reading it fails (EISDIR) inside `hts_hopen`.
         if f.metadata().is_ok_and(|m| m.is_dir()) {
@@ -314,10 +333,15 @@ fn head_input<R: io::Read + 'static>(
             eprintln!("samtools head: failed to open standard input for reading");
         } else {
             // `print_error_errno`: htslib's errno (a missing CRAM reference is EINVAL).
-            let why = match samx_core::io::open_file(fname) {
-                Err(e) => super::htsopts::errno_text(&e),
-                Ok(_) if std::path::Path::new(fname).is_dir() => "Is a directory".to_string(),
-                Ok(_) => "Invalid argument".to_string(),
+            let path = fname.split_once("##idx##").map_or(fname, |(p, _)| p);
+            let why = if samx_core::remote::is_url(path) {
+                "Invalid argument".to_string()
+            } else {
+                match samx_core::io::open_file(fname) {
+                    Err(e) => super::htsopts::errno_text(&e),
+                    Ok(_) if std::path::Path::new(fname).is_dir() => "Is a directory".to_string(),
+                    Ok(_) => "Invalid argument".to_string(),
+                }
             };
             eprintln!("samtools head: failed to open \"{fname}\" for reading: {why}");
         }

@@ -218,6 +218,9 @@ fn open_raw(path: &str) -> io::Result<Box<dyn Read>> {
     if path == "-" {
         return Ok(Box::new(io::stdin()));
     }
+    if samx_core::remote::is_url(path) {
+        return Ok(Box::new(samx_core::io::open_stream(path)?));
+    }
     let f = samx_core::io::open_file(path)?;
     if f.metadata().is_ok_and(|m| m.is_dir()) {
         return Err(samx_core::hts_log::os_error(21));
@@ -551,7 +554,7 @@ pub fn run(args: &[String]) -> Result<u8> {
         // Plain text that htslib does not detect as SAM has no header to read.
         let not_sam = r.format() == samx_core::io::Format::Sam
             && hdr_name != "-"
-            && samx_core::io::open_file(hdr_name)
+            && samx_core::io::open_stream(hdr_name)
                 .and_then(|f| {
                     let mut head = Vec::with_capacity(1024);
                     f.take(1024).read_to_end(&mut head).map(|_| head)
@@ -607,6 +610,12 @@ pub fn run(args: &[String]) -> Result<u8> {
 }
 
 fn open_input(path: &str, inplace: bool) -> io::Result<Input> {
+    if inplace && samx_core::remote::is_url(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cannot reheader remote URL in-place",
+        ));
+    }
     if inplace && path != "-" {
         // sam_open(fn, "r+") needs the file to be writable.
         OpenOptions::new().read(true).write(true).open(path)?;

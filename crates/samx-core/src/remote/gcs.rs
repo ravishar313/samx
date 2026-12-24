@@ -310,10 +310,21 @@ fn resolve_token() -> io::Result<Option<String>> {
             return Ok(Some(tok));
         }
     }
+    static GCE_NEGATIVE: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+    let neg_cache = GCE_NEGATIVE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = neg_cache.lock()
+        && let Some(until) = *guard
+        && Instant::now() < until
+    {
+        return Ok(None);
+    }
     if let Ok(tok) = cached_or_fetch("gce", || {
         load_gce_metadata_token().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no gce"))
     }) {
         return Ok(Some(tok));
+    }
+    if let Ok(mut guard) = neg_cache.lock() {
+        *guard = Some(Instant::now() + Duration::from_secs(60));
     }
     Ok(None)
 }

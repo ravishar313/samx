@@ -40,7 +40,7 @@ fn seq_and_md(line: &[u8]) -> (&[u8], Option<&[u8]>) {
 
 /// `MD2ref` for the plain SAM file `path` (its header already read into `h`): 0 or -1.
 pub(super) fn md2ref(path: &str, h: &Header, out: &mut dyn Write, verbose: bool) -> i32 {
-    let Ok(f) = samx_core::io::open_file(path) else {
+    let Ok(f) = samx_core::io::open_stream(path) else {
         return -1;
     };
     let mut rd = BufReader::with_capacity(1 << 16, f);

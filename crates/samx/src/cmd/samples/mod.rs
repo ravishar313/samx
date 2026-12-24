@@ -145,7 +145,7 @@ enum IndexKind {
 }
 
 fn index_kind(path: &str) -> IndexKind {
-    let Ok(mut f) = samx_core::io::open_file(path) else {
+    let Ok(mut f) = samx_core::io::open_stream(path) else {
         return IndexKind::Bai;
     };
     let mut head = vec![0u8; 1 << 16];
@@ -184,7 +184,7 @@ fn index_kind(path: &str) -> IndexKind {
 /// Whether htslib recognises the file as something `sam_open` reads. Unreadable and empty files
 /// are left to the open itself.
 fn readable_format(path: &str) -> bool {
-    let Ok(mut f) = samx_core::io::open_file(path) else {
+    let Ok(mut f) = samx_core::io::open_stream(path) else {
         return true;
     };
     let mut head = Vec::new();
@@ -217,7 +217,7 @@ fn is_bam(path: &str) -> bool {
 
 /// The first four (decompressed) bytes of the file.
 fn binary_magic(path: &str) -> Option<&'static [u8; 4]> {
-    let Ok(mut f) = samx_core::io::open_file(path) else {
+    let Ok(mut f) = samx_core::io::open_stream(path) else {
         return None;
     };
     let mut head = Vec::new();
@@ -263,20 +263,28 @@ fn crai_int(s: &[u8], pos: &mut usize) -> Option<i64> {
 
 /// `cram_index_load`: whether the `.crai` at `path` loads for a file with `nref` references.
 fn crai_loads(path: &str, nref: usize) -> bool {
-    let Ok(raw) = samx_core::io::read_file(path) else {
+    const MAX_INDEX_BYTES: u64 = 256 << 20;
+    let Ok(raw) = samx_core::io::read_bytes(path, MAX_INDEX_BYTES) else {
         return false;
     };
+    crai_loads_bytes(&raw, nref)
+}
+
+fn crai_loads_bytes(raw: &[u8], nref: usize) -> bool {
+    const MAX_CRAI_UNCOMPRESSED: u64 = 256 << 20;
     let text = if raw.starts_with(&[0x1f, 0x8b]) {
         let mut out = Vec::new();
-        if flate2::read::MultiGzDecoder::new(&raw[..])
+        if flate2::read::MultiGzDecoder::new(raw)
+            .take(MAX_CRAI_UNCOMPRESSED.saturating_add(1))
             .read_to_end(&mut out)
             .is_err()
+            || out.len() as u64 > MAX_CRAI_UNCOMPRESSED
         {
             return false;
         }
         out
     } else {
-        raw
+        raw.to_vec()
     };
     if text.is_empty() {
         return false;
@@ -324,6 +332,11 @@ fn has_index(fname: &str, index: Option<&str>, nref: usize) -> bool {
     match index_kind(file) {
         IndexKind::None => false,
         IndexKind::Bai => {
+            if samx_core::remote::is_url(file)
+                || index.as_deref().is_some_and(samx_core::remote::is_url)
+            {
+                return samx_core::stats::load_index_logged(file, index.as_deref()).is_some();
+            }
             let path = match index {
                 Some(i) => Some(i),
                 None => find_index(file, ".bai").map(|p| p.to_string_lossy().into_owned()),
@@ -338,6 +351,25 @@ fn has_index(fname: &str, index: Option<&str>, nref: usize) -> bool {
         }
         // `cram_index_load` logs even with `HTS_IDX_SILENT_FAIL`.
         IndexKind::Crai => {
+            if samx_core::remote::is_url(file)
+                || index.as_deref().is_some_and(samx_core::remote::is_url)
+            {
+                const MAX_INDEX_BYTES: u64 = 256 << 20;
+                return match samx_core::region::load_index_bytes(
+                    file,
+                    index.as_deref(),
+                    ".crai",
+                    MAX_INDEX_BYTES,
+                ) {
+                    Ok(raw) => crai_loads_bytes(&raw, nref),
+                    Err(_) => {
+                        eprintln!(
+                            "[E::cram_index_load] Could not retrieve index file for '{fname}'"
+                        );
+                        false
+                    }
+                };
+            }
             let path = match index {
                 Some(i) => i,
                 None => match find_index(file, ".crai") {

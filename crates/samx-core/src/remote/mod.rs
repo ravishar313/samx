@@ -256,6 +256,17 @@ pub(super) fn get_with_retry(
     unreachable!("retry loop always returns")
 }
 
+/// Validate an `x-amz-bucket-region` header token before substituting it into an S3 endpoint
+/// hostname (`s3.<region>.amazonaws.com`) or SigV4 credential scope.
+#[cfg(feature = "remote")]
+fn is_valid_aws_region(region: &str) -> bool {
+    !region.is_empty()
+        && region.len() <= 64
+        && region
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 #[cfg(feature = "remote")]
 fn fetch_url_with_retry(
     url: &str,
@@ -267,8 +278,8 @@ fn fetch_url_with_retry(
         let (target, headers) = resolve_get(url)?;
         let mut req = agent().get(&target);
         if url.starts_with("s3://") {
-            // S3 returns 301 + `x-amz-bucket-region` without a `Location` header; handle it
-            // directly instead of letting ureq error with `missing a location header`.
+            // S3 returns 301/307 + `x-amz-bucket-region`; handle it directly so SigV4 credentials
+            // are never forwarded to arbitrary `Location` redirect targets.
             req = req
                 .config()
                 .max_redirects(0)
@@ -285,14 +296,14 @@ fn fetch_url_with_retry(
             Ok(resp) => {
                 let code = resp.status().as_u16();
                 if url.starts_with("s3://")
-                    && matches!(code, 301 | 400 | 403)
+                    && matches!(code, 301 | 307 | 400 | 403)
                     && !region_retried
                     && let Some(new_reg) = resp
                         .headers()
                         .get("x-amz-bucket-region")
                         .and_then(|v| v.to_str().ok())
                         .map(str::trim)
-                        .filter(|s| !s.is_empty())
+                        .filter(|s| is_valid_aws_region(s))
                     && s3::remember_bucket_region(url, new_reg)
                 {
                     region_retried = true;

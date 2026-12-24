@@ -136,9 +136,15 @@ pub(crate) fn open_fasta(path: &Path) -> io::Result<Fasta> {
     } else if let Some(s) = path.to_str()
         && crate::remote::is_url(s)
     {
-        let base = s.split_once('?').map_or(s, |(b, _)| b);
-        if base.ends_with(".fai") {
-            let f = s.strip_suffix(".fai").unwrap_or(s);
+        let (base, query) = match s.split_once('?') {
+            Some((b, q)) => (b, Some(q)),
+            None => (s, None),
+        };
+        if let Some(stem) = base.strip_suffix(".fai") {
+            let f = match query {
+                Some(q) => format!("{stem}?{q}"),
+                None => stem.to_string(),
+            };
             (PathBuf::from(f), PathBuf::from(s), true)
         } else {
             (
@@ -253,6 +259,9 @@ struct Adapter {
     ref_cache: Option<OsString>,
     /// FASTAs opened from `UR` fields.
     ur_files: HashMap<String, Fasta>,
+    /// In-memory cache of remote MD5 downloads so `md5_of` followed by `load` does not
+    /// re-download the same reference when `REF_CACHE` is unset.
+    remote_cache: std::sync::Mutex<HashMap<String, Vec<u8>>>,
     /// Log htslib's messages for references that cannot be loaded (the reader's
     /// `cram_get_ref`; the writer logs its own).
     log: bool,
@@ -505,111 +514,28 @@ impl Adapter {
 }
 
 impl Adapter {
-    /// `REF_CACHE`, then the local and remote entries of `REF_PATH`: a file holding the bare
-    /// sequence. Remote `http(s)://` / `URL=http(s)://` downloads are MD5-verified and atomically
+    /// `REF_CACHE`, then the entries of `REF_PATH` strictly left-to-right (local and remote):
+    /// a file holding the bare sequence. Remote URL downloads are MD5-verified and atomically
     /// written into `REF_CACHE` when configured.
     fn by_md5(&self, m5: &str) -> Option<Vec<u8>> {
-        if let Some(seq) = self.try_md5_paths(m5, read_seq) {
-            return Some(seq);
-        }
-        self.fetch_remote_md5(m5)
-    }
-
-    fn fetch_remote_md5(&self, m5: &str) -> Option<Vec<u8>> {
-        use std::io::Write;
-        use std::sync::atomic::{AtomicU64, Ordering};
-        use std::time::{SystemTime, UNIX_EPOCH};
-        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-        const MAX_REF_BYTES: u64 = 2 << 30;
         if !is_valid_m5(m5) {
             return None;
         }
-        let path = match &self.ref_path {
-            Some(p) => p.to_string_lossy().into_owned(),
-            None => std::env::var("RAWDATA").unwrap_or_default(),
-        };
         let want = m5.to_ascii_lowercase();
-        for dir in search_path(&path) {
-            let tmpl = dir.strip_prefix("URL=").unwrap_or(&dir);
-            if !crate::remote::is_url(tmpl) {
-                continue;
-            }
-            let url = expand_path(&want, tmpl, usize::MAX);
-            let Ok(mut seq) = crate::remote::read_bytes(&url, MAX_REF_BYTES) else {
-                continue;
-            };
-            seq.retain(|b| !b.is_ascii_whitespace());
-            seq.make_ascii_uppercase();
-            let mut md5 = noodles::cram::md5::Md5::new();
-            md5.update(&seq);
-            let got = digest_hex(md5.finalize());
-            if got != want {
-                continue;
-            }
-            if let Some(cache) = self.ref_cache.as_ref().and_then(|c| c.to_str())
-                && !cache.is_empty()
-            {
-                let dest = PathBuf::from(expand_path(&want, cache, usize::MAX));
-                if let Some(parent) = dest.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let nanos = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |d| d.as_nanos() as u64);
-                let mut created = None;
-                for attempt in 0u64..16 {
-                    let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-                    let nonce = nanos.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (n << 16) ^ attempt;
-                    let tmp = PathBuf::from(format!(
-                        "{}.tmp.{}.{:016x}",
-                        dest.display(),
-                        std::process::id(),
-                        nonce
-                    ));
-                    match std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&tmp)
-                    {
-                        Ok(f) => {
-                            created = Some((tmp, f));
-                            break;
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                        Err(_) => break,
-                    }
-                }
-                if let Some((tmp, mut f)) = created {
-                    let wrote = f.write_all(&seq).and_then(|()| f.sync_data()).is_ok();
-                    drop(f);
-                    if !wrote || std::fs::rename(&tmp, &dest).is_err() {
-                        let _ = std::fs::remove_file(&tmp);
-                    }
-                }
-            }
+        let candidates: [&str; 2] = [m5, &want];
+        let count = if want == m5 { 1 } else { 2 };
+        if let Ok(mut cache) = self.remote_cache.lock()
+            && let Some(seq) = cache.remove(&want)
+        {
             return Some(seq);
         }
-        None
-    }
-
-    fn try_md5_paths<T>(&self, m5: &str, mut f: impl FnMut(&Path) -> Option<T>) -> Option<T> {
-        if !is_valid_m5(m5) {
-            return None;
-        }
-        // Try verbatim M5 first (matching htslib-populated caches on case-sensitive filesystems),
-        // then lowercase if the header carried uppercase hex.
-        let lower = m5.to_ascii_lowercase();
-        let candidates: [&str; 2] = [m5, &lower];
-        let count = if lower == m5 { 1 } else { 2 };
         if let Some(cache) = self.ref_cache.as_ref().and_then(|c| c.to_str())
             && !cache.is_empty()
         {
             for &key in &candidates[..count] {
                 let p = expand_path(key, cache, usize::MAX);
-                if let Some(v) = f(Path::new(&p)) {
-                    return Some(v);
+                if let Some(seq) = read_seq(Path::new(&p)) {
+                    return Some(seq);
                 }
             }
         }
@@ -618,17 +544,138 @@ impl Adapter {
             None => std::env::var("RAWDATA").unwrap_or_default(),
         };
         for dir in search_path(&path) {
-            if dir.starts_with("URL=") || dir.contains("://") {
-                continue;
-            }
-            for &key in &candidates[..count] {
-                let p = expand_path(key, &dir, usize::MAX);
-                if let Some(v) = f(Path::new(&p)) {
-                    return Some(v);
+            let tmpl = dir.strip_prefix("URL=").unwrap_or(&dir);
+            if crate::remote::is_url(tmpl) {
+                if let Some(seq) = self.fetch_remote_md5_from(&want, tmpl, false) {
+                    return Some(seq);
+                }
+            } else if !dir.starts_with("URL=") && !dir.contains("://") {
+                for &key in &candidates[..count] {
+                    let p = expand_path(key, &dir, usize::MAX);
+                    if let Some(seq) = read_seq(Path::new(&p)) {
+                        return Some(seq);
+                    }
                 }
             }
         }
         None
+    }
+
+    /// Resolve MD5 in the same left-to-right order as [`Self::by_md5`], streaming local files
+    /// without loading them whole and caching any remote fetch in memory for subsequent loads.
+    fn md5_by_m5(&self, m5: &str) -> Option<String> {
+        if !is_valid_m5(m5) {
+            return None;
+        }
+        let want = m5.to_ascii_lowercase();
+        let candidates: [&str; 2] = [m5, &want];
+        let count = if want == m5 { 1 } else { 2 };
+        if let Ok(cache) = self.remote_cache.lock()
+            && cache.contains_key(&want)
+        {
+            return Some(want);
+        }
+        if let Some(cache) = self.ref_cache.as_ref().and_then(|c| c.to_str())
+            && !cache.is_empty()
+        {
+            for &key in &candidates[..count] {
+                let p = expand_path(key, cache, usize::MAX);
+                if let Some(hex) = stream_bare_seq_md5(Path::new(&p)) {
+                    return Some(hex);
+                }
+            }
+        }
+        let path = match &self.ref_path {
+            Some(p) => p.to_string_lossy().into_owned(),
+            None => std::env::var("RAWDATA").unwrap_or_default(),
+        };
+        for dir in search_path(&path) {
+            let tmpl = dir.strip_prefix("URL=").unwrap_or(&dir);
+            if crate::remote::is_url(tmpl) {
+                if self.fetch_remote_md5_from(&want, tmpl, true).is_some() {
+                    return Some(want);
+                }
+            } else if !dir.starts_with("URL=") && !dir.contains("://") {
+                for &key in &candidates[..count] {
+                    let p = expand_path(key, &dir, usize::MAX);
+                    if let Some(hex) = stream_bare_seq_md5(Path::new(&p)) {
+                        return Some(hex);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn fetch_remote_md5_from(&self, want: &str, tmpl: &str, cache_in_mem: bool) -> Option<Vec<u8>> {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        const MAX_REF_BYTES: u64 = 2 << 30;
+        let url = expand_path(want, tmpl, usize::MAX);
+        let mut seq = crate::remote::read_bytes(&url, MAX_REF_BYTES).ok()?;
+        seq.retain(|b| !b.is_ascii_whitespace());
+        seq.make_ascii_uppercase();
+        let mut md5 = noodles::cram::md5::Md5::new();
+        md5.update(&seq);
+        if digest_hex(md5.finalize()) != want {
+            return None;
+        }
+        let mut persisted = false;
+        if let Some(cache) = self.ref_cache.as_ref().and_then(|c| c.to_str())
+            && !cache.is_empty()
+        {
+            let dest = PathBuf::from(expand_path(want, cache, usize::MAX));
+            if let Some(parent) = dest.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos() as u64);
+            let mut created = None;
+            for attempt in 0u64..16 {
+                let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let nonce = nanos.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (n << 16) ^ attempt;
+                let tmp = PathBuf::from(format!(
+                    "{}.tmp.{}.{:016x}",
+                    dest.display(),
+                    std::process::id(),
+                    nonce
+                ));
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp)
+                {
+                    Ok(f) => {
+                        created = Some((tmp, f));
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(_) => break,
+                }
+            }
+            if let Some((tmp, mut f)) = created {
+                let wrote = f.write_all(&seq).and_then(|()| f.sync_data()).is_ok();
+                drop(f);
+                if wrote && std::fs::rename(&tmp, &dest).is_ok() {
+                    persisted = true;
+                } else {
+                    let _ = std::fs::remove_file(&tmp);
+                    persisted = dest.is_file();
+                }
+            }
+        }
+        if cache_in_mem && !persisted {
+            if let Ok(mut cache) = self.remote_cache.lock() {
+                cache.insert(want.to_string(), seq);
+            }
+            return Some(Vec::new());
+        }
+        Some(seq)
     }
 }
 
@@ -816,6 +863,7 @@ pub(crate) fn repository(reference: Option<&Path>) -> io::Result<(fasta::Reposit
         ref_path: std::env::var_os("REF_PATH"),
         ref_cache: std::env::var_os("REF_CACHE"),
         ur_files: HashMap::new(),
+        remote_cache: std::sync::Mutex::new(HashMap::new()),
         log: true,
     };
     Ok((fasta::Repository::new(adapter), refs))
@@ -874,6 +922,7 @@ impl RefLoader {
                 ref_path: std::env::var_os("REF_PATH"),
                 ref_cache: std::env::var_os("REF_CACHE"),
                 ur_files: HashMap::new(),
+                remote_cache: std::sync::Mutex::new(HashMap::new()),
                 log: false,
             },
             primary_path,
@@ -915,7 +964,7 @@ impl RefLoader {
         }
         let sq = self.adapter.refs.0.get()?.get(name)?.clone();
         if let Some(m5) = &sq.m5
-            && let Some(hex) = self.adapter.try_md5_paths(m5, stream_bare_seq_md5)
+            && let Some(hex) = self.adapter.md5_by_m5(m5)
         {
             return Some(Ok(hex));
         }

@@ -324,9 +324,14 @@ fn main_stats(args: &[String]) -> Result<u8, Exit> {
     match io::BufRead::fill_buf(&mut input) {
         // htslib detects no alignment format in an empty or non-SAM text input.
         Ok(head) if !head.is_empty() && is_alignment(head) => {}
-        _ => return Err(header_failed()),
+        _ => {
+            samx_core::hts_log::take_opened_eof_state();
+            return Err(header_failed());
+        }
     }
-    let mut reader = match AlignmentReader::from_reader(input, &ropts) {
+    let reader = AlignmentReader::from_reader(input, &ropts);
+    samx_core::hts_log::take_opened_eof_state();
+    let mut reader = match reader {
         Ok(r) => r,
         Err(_) => return Err(header_failed()),
     };
@@ -481,6 +486,13 @@ fn open_input(path: &str) -> io::Result<Box<dyn io::BufRead>> {
     let path = path.split_once("##idx##").map_or(path, |(p, _)| p);
     if path == "-" {
         return Ok(Box::new(io::BufReader::with_capacity(1 << 16, io::stdin())));
+    }
+    if samx_core::remote::is_url(path) {
+        let s = samx_core::io::open_stream(path)?;
+        if let Some(re) = s.remote_eof() {
+            samx_core::hts_log::set_opened_eof_remote(re);
+        }
+        return Ok(Box::new(io::BufReader::with_capacity(1 << 16, s)));
     }
     let f = samx_core::io::open_file(path)?;
     if f.metadata().is_ok_and(|m| m.is_dir()) {

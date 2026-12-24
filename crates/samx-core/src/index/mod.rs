@@ -82,6 +82,19 @@ pub fn build_from_path(path: &str, opts: BuildOptions) -> Result<Vec<u8>, BuildE
     if path == "-" {
         return build(io::stdin().lock(), opts);
     }
+    if crate::remote::is_url(path) {
+        let s = crate::io::open_stream(path).map_err(BuildError::Open)?;
+        if let Some(re) = s.remote_eof() {
+            crate::hts_log::set_opened_eof_remote(re);
+        }
+        let res = build_with(
+            BufReader::with_capacity(1 << 16, s),
+            opts,
+            bgzf::Reader::with_read_thread,
+        );
+        crate::hts_log::take_opened_eof_state();
+        return res;
+    }
     let mut f = crate::io::open_file(path).map_err(BuildError::Open)?;
     if f.metadata().is_ok_and(|m| m.is_dir()) {
         return Err(BuildError::Open(crate::hts_log::os_error(21)));
