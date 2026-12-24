@@ -24,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import perf
-from .paths import DATA, METRICS, ROOT, platform_name, scratch
+from .paths import DATA, METRICS, ROOT, platform_name, provenance, scratch
 
 # Python versions of perf.STDOUT_FILTER (lines dropped before hashing).
 DROP = {
@@ -118,8 +118,11 @@ def run(bin_: Path, subs: list[str], match: str | None) -> int:
     for k in failed:
         print(f"  FAIL {k}")
     out = METRICS / "results" / f"{platform_name()}-large.json"
-    out.write_text(json.dumps({"at": datetime.now().isoformat(timespec="minutes"),
-                               "pass": total - len(failed), "total": total, "benches": results},
+    prov = provenance(bin_)
+    now = datetime.now().isoformat(timespec="minutes")
+    stamped = {k: {**v, "at": now, **prov} for k, v in results.items()}
+    out.write_text(json.dumps({"at": now, **prov,
+                               "pass": total - len(failed), "total": total, "benches": stamped},
                               indent=1, sort_keys=True) + "\n")
     return 0 if not failed and not no_baseline and total else 1
 
@@ -349,9 +352,15 @@ def extra(bin_: Path, expect: bool, only: str | None) -> int:
     print(f"win-extra: {n}/{len(results)} match samtools")
     # A --match run updates its checks in the record and keeps the others.
     out = METRICS / "results" / f"{platform_name()}-extra.json"
-    old = json.loads(out.read_text()).get("checks", {}) if only and out.exists() else {}
-    merged = {k: v for k, v in {**old, **results}.items() if k in {c["id"] for c in EXTRA}}
-    out.write_text(json.dumps({"at": datetime.now().isoformat(timespec="minutes"),
+    prov = provenance(bin_)
+    now = datetime.now().isoformat(timespec="minutes")
+    stamped = {k: {**v, "at": now, **prov} for k, v in results.items()}
+    prev_doc = json.loads(out.read_text()) if only and out.exists() else {}
+    old = prev_doc.get("checks", {})
+    merged = {k: v for k, v in {**old, **stamped}.items() if k in {c["id"] for c in EXTRA}}
+    same_bin = not only or (prov.get("bin_sha256") and prev_doc.get("bin_sha256") == prov.get("bin_sha256"))
+    top_prov = prov if same_bin else {}
+    out.write_text(json.dumps({"at": now, **top_prov,
                                "pass": sum(r["ok"] for r in merged.values()), "total": len(merged),
                                "checks": merged}, indent=1, sort_keys=True) + "\n")
     return 0 if n == len(results) else 1

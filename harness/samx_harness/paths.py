@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import platform
+import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -44,6 +46,53 @@ SCRATCH = ROOT / ".tmp"
 def scratch() -> str:
     SCRATCH.mkdir(exist_ok=True)
     return str(SCRATCH)
+
+
+def provenance(bin_: Path | None = None) -> dict[str, object]:
+    """Best-effort git SHA/dirty state, binary SHA-256, and `samx --version` for metrics provenance."""
+    info: dict[str, object] = {}
+    try:
+        r = subprocess.run(
+            ["git", "rev-parse", "--short=12", "HEAD"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            info["git_sha"] = r.stdout.strip()
+        st = subprocess.run(
+            ["git", "status", "--porcelain", "--", ".", ":!metrics/"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if st.returncode == 0:
+            info["git_dirty"] = bool(st.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if bin_ is not None and bin_.exists():
+        try:
+            h = hashlib.sha256()
+            with open(bin_, "rb") as f:
+                while chunk := f.read(1 << 20):
+                    h.update(chunk)
+            info["bin_sha256"] = h.hexdigest()
+        except OSError:
+            pass
+        try:
+            r = subprocess.run(
+                [str(bin_), "--version"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                info["samx_version"] = r.stdout.splitlines()[0].strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return info
 
 
 _WIN_RESERVED = {"con", "prn", "aux", "nul", "conin$", "conout$"} | {

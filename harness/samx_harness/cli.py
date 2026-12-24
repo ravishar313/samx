@@ -79,7 +79,7 @@ def _run(ns: argparse.Namespace) -> int:
         if stale:
             print(f"  stderr now matches samtools, drop from tests/stderr_known.txt: {' '.join(stale)}")
     if not ns.no_write and not only:
-        scoreboard.write_platform_results(ns.platform or platform_name(), suites)
+        scoreboard.write_platform_results(ns.platform or platform_name(), suites, bin_=bin_)
         scoreboard.write()
     return 1 if failed else 0
 
