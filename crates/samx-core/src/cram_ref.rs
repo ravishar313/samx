@@ -518,8 +518,12 @@ impl Adapter {
     fn fetch_remote_md5(&self, m5: &str) -> Option<Vec<u8>> {
         use std::io::Write;
         use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
         static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         const MAX_REF_BYTES: u64 = 2 << 30;
+        if !is_valid_m5(m5) {
+            return None;
+        }
         let path = match &self.ref_path {
             Some(p) => p.to_string_lossy().into_owned(),
             None => std::env::var("RAWDATA").unwrap_or_default(),
@@ -530,7 +534,7 @@ impl Adapter {
             if !crate::remote::is_url(tmpl) {
                 continue;
             }
-            let url = expand_path(m5, tmpl, usize::MAX);
+            let url = expand_path(&want, tmpl, usize::MAX);
             let Ok(mut seq) = crate::remote::read_bytes(&url, MAX_REF_BYTES) else {
                 continue;
             };
@@ -545,29 +549,44 @@ impl Adapter {
             if let Some(cache) = self.ref_cache.as_ref().and_then(|c| c.to_str())
                 && !cache.is_empty()
             {
-                let dest = PathBuf::from(expand_path(m5, cache, usize::MAX));
+                let dest = PathBuf::from(expand_path(&want, cache, usize::MAX));
                 if let Some(parent) = dest.parent()
                     && !parent.as_os_str().is_empty()
                 {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-                let tmp = PathBuf::from(format!(
-                    "{}.tmp.{}.{}",
-                    dest.display(),
-                    std::process::id(),
-                    n
-                ));
-                let wrote = std::fs::File::create(&tmp)
-                    .and_then(|mut f| {
-                        f.write_all(&seq)?;
-                        f.sync_data()
-                    })
-                    .is_ok();
-                if wrote {
-                    let _ = std::fs::rename(&tmp, &dest);
-                } else {
-                    let _ = std::fs::remove_file(&tmp);
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos() as u64);
+                let mut created = None;
+                for attempt in 0u64..16 {
+                    let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let nonce = nanos.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (n << 16) ^ attempt;
+                    let tmp = PathBuf::from(format!(
+                        "{}.tmp.{}.{:016x}",
+                        dest.display(),
+                        std::process::id(),
+                        nonce
+                    ));
+                    match std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&tmp)
+                    {
+                        Ok(f) => {
+                            created = Some((tmp, f));
+                            break;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                        Err(_) => break,
+                    }
+                }
+                if let Some((tmp, mut f)) = created {
+                    let wrote = f.write_all(&seq).and_then(|()| f.sync_data()).is_ok();
+                    drop(f);
+                    if !wrote || std::fs::rename(&tmp, &dest).is_err() {
+                        let _ = std::fs::remove_file(&tmp);
+                    }
                 }
             }
             return Some(seq);
@@ -576,12 +595,22 @@ impl Adapter {
     }
 
     fn try_md5_paths<T>(&self, m5: &str, mut f: impl FnMut(&Path) -> Option<T>) -> Option<T> {
+        if !is_valid_m5(m5) {
+            return None;
+        }
+        // Try verbatim M5 first (matching htslib-populated caches on case-sensitive filesystems),
+        // then lowercase if the header carried uppercase hex.
+        let lower = m5.to_ascii_lowercase();
+        let candidates: [&str; 2] = [m5, &lower];
+        let count = if lower == m5 { 1 } else { 2 };
         if let Some(cache) = self.ref_cache.as_ref().and_then(|c| c.to_str())
             && !cache.is_empty()
         {
-            let p = expand_path(m5, cache, usize::MAX);
-            if let Some(v) = f(Path::new(&p)) {
-                return Some(v);
+            for &key in &candidates[..count] {
+                let p = expand_path(key, cache, usize::MAX);
+                if let Some(v) = f(Path::new(&p)) {
+                    return Some(v);
+                }
             }
         }
         let path = match &self.ref_path {
@@ -592,13 +621,19 @@ impl Adapter {
             if dir.starts_with("URL=") || dir.contains("://") {
                 continue;
             }
-            let p = expand_path(m5, &dir, usize::MAX);
-            if let Some(v) = f(Path::new(&p)) {
-                return Some(v);
+            for &key in &candidates[..count] {
+                let p = expand_path(key, &dir, usize::MAX);
+                if let Some(v) = f(Path::new(&p)) {
+                    return Some(v);
+                }
             }
         }
         None
     }
+}
+
+fn is_valid_m5(m5: &str) -> bool {
+    m5.len() == 32 && m5.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn digest_hex(d: [u8; 16]) -> String {

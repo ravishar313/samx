@@ -571,6 +571,7 @@ impl<'a> Enc<'a> {
                             apos0 += l;
                         }
                         if l < cig_len && len > 0 {
+                            let rem = cig_len - l;
                             if no_ref && !v3 {
                                 while l < cig_len && spos < len {
                                     let base = self.seq[spos as usize];
@@ -583,7 +584,7 @@ impl<'a> Enc<'a> {
                                 }
                             } else if no_ref {
                                 // 'b': a run of bases.
-                                let n = cig_len - l;
+                                let n = rem;
                                 f.add(b'b', spos + 1);
                                 put_itf8(&mut f.buf.ds[ds::BB_LEN], n as i32);
                                 for i in 0..n {
@@ -605,7 +606,7 @@ impl<'a> Enc<'a> {
                                     spos += 1;
                                 }
                             }
-                            apos0 += cig_len;
+                            apos0 += rem;
                         } else if len == 0 {
                             verbatim_nm = true;
                             verbatim_md = true;
@@ -667,7 +668,7 @@ impl<'a> Enc<'a> {
                             }
                             f.buf.byte(ds::IN, 0);
                         }
-                        if no_ref && len > 0 {
+                        if no_ref && cram_flags & CF_PRESERVE_QUAL == 0 && len > 0 {
                             for _ in 0..cig_len {
                                 let q = seq_at(qual, spos);
                                 f.add(b'Q', spos + 1);
@@ -929,12 +930,9 @@ impl<'a> Enc<'a> {
                 self.dict.keys.push(key);
             }
             let blk = buf.tag(key);
-            if t == b'B' {
+            if matches!(t, b'B' | b'Z' | b'H') {
                 put_itf8(blk, vlen as i32);
                 blk.extend_from_slice(&aux[v..v + vlen]);
-            } else if t == b'Z' || t == b'H' {
-                blk.extend_from_slice(&aux[v..v + vlen]);
-                blk.push(b'\t');
             } else {
                 blk.extend_from_slice(&aux[v..v + vlen]);
             }
@@ -988,7 +986,7 @@ fn compress(o: &EncOpts, kind: Kind, src: &[u8], lens: &[usize]) -> (u8, Vec<u8>
                 .map(|d| (method::ARITH, d))
         } else if v31 && o.use_rans {
             Some((method::RANSNX16, super::rans::encode_nx16(o1, src)))
-        } else if o.use_rans {
+        } else if o.major >= 3 && o.use_rans {
             codec::rans4x8(o1, src).ok().map(|d| (method::RANS4X8, d))
         } else {
             gz()
@@ -1166,8 +1164,7 @@ fn compression_header(dict: &Dict, ap_delta: bool, rr: bool, rn: bool, v3: bool)
         put_itf8(&mut te, key as i32);
         let id = key as i32;
         match (key & 0xff) as u8 {
-            b'Z' | b'H' => enc_byte_array_stop(&mut te, b'\t', id),
-            b'B' => {
+            b'B' | b'Z' | b'H' => {
                 let mut l = Vec::new();
                 enc_external(&mut l, id);
                 let mut v = Vec::new();

@@ -361,6 +361,18 @@ fn load_index_bytes(
     crate::io::read_bytes(&ip, max_bytes)
 }
 
+/// Load a CRAM `.crai` index for `path` (local or remote URL, supporting `##idx##` and explicit
+/// `index`).
+pub fn load_crai(path: &str, index: Option<&str>) -> io::Result<cram::crai::Index> {
+    const MAX_INDEX_BYTES: u64 = 256 << 20;
+    let (data_path, explicit) = match path.split_once("##idx##") {
+        Some((p, i)) => (p, Some(i)),
+        None => (path, index),
+    };
+    let raw = load_index_bytes(data_path, explicit, ".crai", MAX_INDEX_BYTES)?;
+    read_crai_from_bytes(&raw)
+}
+
 /// Record reader over a BGZF file indexed by virtual offsets: BAM, or BGZF SAM (htslib indexes
 /// `.sam.gz` with a BAI/CSI too).
 /// `cram::crai::fs::read`, faster: the gzip text is inflated in one go and the six integer
@@ -621,6 +633,24 @@ impl IndexedReader {
         match &self.kind {
             Kind::Cram { index, .. } => Some(index),
             _ => None,
+        }
+    }
+
+    /// For each reference `0..n`, whether the loaded index has no data for it (O(1) per contig).
+    pub fn empty_refs(&self, n: usize) -> Vec<bool> {
+        match &self.kind {
+            Kind::Cram { index, .. } => {
+                let mut has = vec![false; n];
+                for r in index {
+                    if let Some(t) = r.reference_sequence_id()
+                        && t < n
+                    {
+                        has[t] = true;
+                    }
+                }
+                has.into_iter().map(|x| !x).collect()
+            }
+            Kind::Bam { index, .. } => index.empty_refs(n),
         }
     }
 
@@ -1674,14 +1704,20 @@ pub(crate) fn read_binning_index(path: &std::path::Path) -> io::Result<Box<dyn B
     })
 }
 
+/// Find and load a concrete BAI or CSI index for `path` (local or remote), or an `explicit`
+/// override.
+pub(crate) fn load_bam_index(path: &str, explicit: Option<&str>) -> io::Result<BamIndex> {
+    const MAX_INDEX_BYTES: u64 = 256 << 20;
+    let raw = load_index_bytes(path, explicit, ".bai", MAX_INDEX_BYTES)?;
+    parse_bam_index(&raw, MAX_INDEX_BYTES)
+}
+
 /// Find and load a BAI or CSI index for `path` (local or remote), or an `explicit` override.
 pub(crate) fn load_binning_index(
     path: &str,
     explicit: Option<&str>,
 ) -> io::Result<Box<dyn BinningIndex>> {
-    const MAX_INDEX_BYTES: u64 = 256 << 20;
-    let raw = load_index_bytes(path, explicit, ".bai", MAX_INDEX_BYTES)?;
-    Ok(match parse_bam_index(&raw, MAX_INDEX_BYTES)? {
+    Ok(match load_bam_index(path, explicit)? {
         BamIndex::Bai(i, _) => Box::new(i),
         BamIndex::Csi(i) => Box::new(i),
     })
@@ -1854,7 +1890,7 @@ fn validate_bai_counts(buf: &[u8]) -> io::Result<()> {
 }
 
 /// A BAI (with its linear index as htslib loads it) or CSI index.
-enum BamIndex {
+pub(crate) enum BamIndex {
     Bai(bam::bai::Index, Vec<Vec<u64>>),
     Csi(csi::Index),
 }
@@ -1899,6 +1935,28 @@ const fn bin_parent(b: usize) -> usize {
 }
 
 impl BamIndex {
+    /// For each reference `0..n`, whether the index has no chunks for it (O(1) per contig).
+    pub(crate) fn empty_refs(&self, n: usize) -> Vec<bool> {
+        let mut empty = vec![true; n];
+        match self {
+            BamIndex::Bai(i, _) => {
+                for (t, r) in i.reference_sequences().iter().enumerate().take(n) {
+                    if r.bins().values().any(|b| !b.chunks().is_empty()) {
+                        empty[t] = false;
+                    }
+                }
+            }
+            BamIndex::Csi(i) => {
+                for (t, r) in i.reference_sequences().iter().enumerate().take(n) {
+                    if r.bins().values().any(|b| !b.chunks().is_empty()) {
+                        empty[t] = false;
+                    }
+                }
+            }
+        }
+        empty
+    }
+
     /// `hts_itr_multi_bam`'s `min_off` and `max_off` for `[beg, end)` on `tid`: no record
     /// overlapping the region starts before `min_off` or at or after `max_off`.
     fn offsets(&self, tid: usize, beg: u64, end: u64) -> (u64, u64) {

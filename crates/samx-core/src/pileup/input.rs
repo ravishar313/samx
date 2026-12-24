@@ -89,6 +89,9 @@ enum Cmd {
     /// `sam_read1` from where htslib's file position stands to the end of the file (an
     /// indexed BAM or BGZF SAM whose `sam_itr_queryi` gave no iterator).
     Rest,
+    /// Lazily inspect which references have no indexed data (only used by `consensus` whole-file
+    /// parallel mode, so region queries and non-coordinator workers pay zero index-scan cost).
+    EmptyRefs(SyncSender<Option<Vec<bool>>>),
 }
 
 // `Ready` is sent once per input; boxing it would only add an allocation.
@@ -219,18 +222,22 @@ impl Out {
 
 type Stream = Box<dyn Read + Send>;
 
-fn open_stream(path: &str) -> io::Result<Stream> {
+fn open_stream(path: &str) -> io::Result<(Stream, Option<crate::hts_log::OpenedEof>)> {
     if path == "-" {
-        return Ok(Box::new(io::stdin()));
+        let eof = crate::hts_log::check_eof_path(path).map(crate::hts_log::OpenedEof::Local);
+        return Ok((Box::new(io::stdin()), eof));
     }
     if crate::remote::is_url(path) {
-        return Ok(Box::new(crate::io::open_stream(path)?));
+        let s = crate::io::open_stream(path)?;
+        let eof = s.remote_eof().map(crate::hts_log::OpenedEof::Remote);
+        return Ok((Box::new(s), eof));
     }
-    let f = crate::io::open_file(path)?;
+    let mut f = crate::io::open_file(path)?;
     if f.metadata().is_ok_and(|m| m.is_dir()) {
         return Err(crate::hts_log::os_error(21));
     }
-    Ok(Box::new(f))
+    let eof = crate::hts_log::check_eof(&mut f).map(crate::hts_log::OpenedEof::Local);
+    Ok((Box::new(f), eof))
 }
 
 fn errno_text(e: &io::Error) -> String {
@@ -379,7 +386,7 @@ enum Src {
     /// An indexed BAM.
     BamIdx {
         reader: RawBamReader<BufReader<crate::io::ByteStream>>,
-        index: Box<dyn BinningIndex>,
+        index: Box<crate::region::BamIndex>,
         /// Virtual offset of the first record.
         first: u64,
         /// Where htslib's file position would be: just past the last record its iterators
@@ -510,7 +517,7 @@ enum SeqSrc {
 fn open_seq(path: &str, opts: &InputOpts) -> Result<(SeqSrc, Header, Format), OpenError> {
     // `hts_open` drops an `##idx##` part.
     let path = path.split_once("##idx##").map_or(path, |(p, _)| p);
-    let mut stream = open_stream(path).map_err(|e| {
+    let (mut stream, eof) = open_stream(path).map_err(|e| {
         crate::hts_log::open_failed_io(path, &e);
         OpenError::Open(errno_text(&e))
     })?;
@@ -518,7 +525,7 @@ fn open_seq(path: &str, opts: &InputOpts) -> Result<(SeqSrc, Header, Format), Op
     let chained = io::Cursor::new(head).chain(stream);
     if fmt == Format::Bam {
         // `bam_hdr_read`'s `bgzf_check_EOF`.
-        crate::hts_log::set_opened_eof(crate::hts_log::check_eof_path(path));
+        crate::hts_log::set_opened_eof_state(eof);
         let mut r = RawBamReader::new(chained, opts.threads);
         let (text, refs) = r.read_header().map_err(|_| OpenError::Header)?;
         let header = header_from_raw(text, &refs).map_err(|_| OpenError::Header)?;
@@ -532,6 +539,7 @@ fn open_seq(path: &str, opts: &InputOpts) -> Result<(SeqSrc, Header, Format), Op
         shared_reference: opts.shared_reference,
     };
     let buffered: Box<dyn BufRead> = Box::new(BufReader::with_capacity(1 << 16, chained));
+    crate::hts_log::set_opened_eof_state(eof);
     let mut reader = AlignmentReader::from_reader(buffered, &ropts)
         .map_err(|e| OpenError::Open(e.to_string()))?;
     reader.set_decode_md(opts.decode_md);
@@ -643,7 +651,7 @@ fn open_idx(
         Some((p, i)) => (p.to_string(), Some(i.to_string())),
         None => (path.to_string(), index.map(str::to_string)),
     };
-    let mut stream = open_stream(&path).map_err(|e| {
+    let (mut stream, _) = open_stream(&path).map_err(|e| {
         crate::hts_log::open_failed_io(&path, &e);
         OpenError::Open(errno_text(&e))
     })?;
@@ -662,20 +670,26 @@ fn open_idx(
         return Err(no_index());
     }
     if fmt == Format::Bam {
-        let idx = rawbam::load_index(&path, index.as_deref()).map_err(|_| no_index())?;
+        let idx = Box::new(
+            crate::region::load_bam_index(&path, index.as_deref()).map_err(|_| no_index())?,
+        );
         let mut stream =
             crate::io::open_stream(&path).map_err(|e| OpenError::Open(errno_text(&e)))?;
         // `bam_hdr_read`'s `bgzf_check_EOF`.
-        let eof = match &mut stream {
-            crate::io::ByteStream::Local(f) => crate::hts_log::check_eof(f),
+        match &mut stream {
+            crate::io::ByteStream::Local(f) => {
+                crate::hts_log::set_opened_eof(crate::hts_log::check_eof(f));
+            }
             #[cfg(feature = "remote")]
-            crate::io::ByteStream::Remote(_) => None,
-        };
-        crate::hts_log::set_opened_eof(eof);
+            crate::io::ByteStream::Remote(r) => {
+                crate::hts_log::set_opened_eof_remote(r.remote_eof());
+            }
+        }
         let mut reader = RawBamReader::new(BufReader::new(stream), opts.threads);
         let (text, refs) = reader.read_header().map_err(|_| OpenError::Header)?;
         let header = header_from_raw(text, &refs).map_err(|_| OpenError::Header)?;
-        let has = index_refs(idx.as_ref(), refs.len());
+        let n_refs = refs.len();
+        let has = index_refs(&**idx, n_refs);
         let first = reader.tell();
         return Ok((
             Src::BamIdx {
@@ -703,6 +717,7 @@ fn open_idx(
     let mut r = IndexedReader::open(&path, index.as_deref(), &ropts).map_err(|_| no_index())?;
     r.set_decode_md(opts.decode_md);
     let header = r.read_header().map_err(|_| OpenError::Header)?;
+    let n_refs = header.parsed().reference_sequences().len();
     let (refs, pos) = if fmt == Format::SamGz {
         // BGZF SAM uses a BAI/CSI index like BAM.
         let ip = match &index {
@@ -711,10 +726,7 @@ fn open_idx(
         };
         match ip.and_then(|p| crate::region::read_binning_index(&p).ok()) {
             Some(i) => (
-                Some(index_refs(
-                    i.as_ref(),
-                    header.parsed().reference_sequences().len(),
-                )),
+                Some(index_refs(i.as_ref(), n_refs)),
                 Some(Box::new(SamGzPos {
                     path: path.clone(),
                     index: i,
@@ -1094,6 +1106,15 @@ fn reader_thread(
     let filter = opts.filter.as_deref();
     let own_filter = filter.map(|e| RecordFilter::new(e, &header));
     while let Ok(cmd) = cmds.recv() {
+        if let Cmd::EmptyRefs(reply) = cmd {
+            let res = match &src {
+                Some(Src::BamIdx { index, .. }) => Some(index.empty_refs(n_targets as usize)),
+                Some(Src::Idx(r, _)) => Some(r.empty_refs(n_targets as usize)),
+                _ => None,
+            };
+            let _ = reply.send(res);
+            continue;
+        }
         out.filter = match (&cmd, filter) {
             // `sam_read1(fp, h, b)` evaluates it against the header it is given.
             (Cmd::AllAs(h), Some(e)) => Some(RecordFilter::new(e, h)),
@@ -1120,15 +1141,7 @@ fn reader_thread(
                     ..
                 }),
             ) => stream_bam_query(
-                reader,
-                index.as_ref(),
-                cache,
-                pos,
-                n_targets,
-                tid,
-                beg,
-                end,
-                &mut out,
+                reader, &***index, cache, pos, n_targets, tid, beg, end, &mut out,
             ),
             (
                 Cmd::All,
@@ -1277,6 +1290,14 @@ impl Input {
             Ok(Msg::Ready(Err(e))) => Err(e),
             _ => Err(OpenError::Open("reader thread failed".into())),
         }
+    }
+
+    /// Lazily inspect, for an indexed input, whether each reference has no data in the loaded index.
+    pub fn empty_refs(&mut self) -> Option<Vec<bool>> {
+        self.drain();
+        let (tx, rx) = sync_channel(1);
+        self.cmd.send(Cmd::EmptyRefs(tx)).ok()?;
+        rx.recv().ok().flatten()
     }
 
     /// Start streaming every record (sequential inputs).

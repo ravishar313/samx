@@ -125,16 +125,48 @@ pub fn cigar_ops(rec: &[u8]) -> Vec<u32> {
     real_cigar(rec).ops().collect()
 }
 
-/// Replace the record's (inline) CIGAR with `ops`, moving the following data.
+/// Replace the record's CIGAR with `ops`, moving the following data.
+///
+/// Handles the SAMv1 §4.2.2 `CG:B,I` long-CIGAR encoding: removes any existing `CG` tag, and when
+/// `ops.len() > 65535` stores the 2-op `<l_seq>S<rlen>N` inline placeholder plus a trailing
+/// `CG:B,I` tag.
 pub fn set_cigar(rec: &mut Vec<u8>, ops: &[u32]) {
+    // Strip only a long-CIGAR backing tag (`CG:B,I` or `CG:B,i`) using a non-logging lookup so a
+    // stray non-array `CG` tag is preserved and aux warnings are not emitted from a setter.
+    let aoff = aux_off(rec);
+    if let Ok(Some(rel)) = aux_get(&rec[aoff..], *b"CG") {
+        let s = aoff + rel;
+        if s >= 2
+            && rec.get(s) == Some(&b'B')
+            && matches!(rec.get(s + 1), Some(b'I' | b'i'))
+            && let Some(e) = skip_aux(rec, s)
+        {
+            rec.drain(s - 2..e);
+        }
+    }
     let s = cigar_off(rec);
     let e = s + 4 * rec.n_cigar();
-    let mut bytes = Vec::with_capacity(ops.len() * 4);
-    for o in ops {
-        bytes.extend_from_slice(&o.to_le_bytes());
+    if ops.len() > 0xffff {
+        let l_qseq = rec.l_seq() as u32;
+        let rlen = cigar_lens(ops.iter().copied()).0 as u32;
+        let mut placeholder = [0u8; 8];
+        placeholder[..4].copy_from_slice(&((l_qseq << 4) | 4).to_le_bytes());
+        placeholder[4..8].copy_from_slice(&((rlen << 4) | 3).to_le_bytes());
+        rec.splice(s..e, placeholder);
+        rec[12..14].copy_from_slice(&2u16.to_le_bytes());
+        rec.extend_from_slice(b"CGBI");
+        rec.extend_from_slice(&(ops.len() as u32).to_le_bytes());
+        for o in ops {
+            rec.extend_from_slice(&o.to_le_bytes());
+        }
+    } else {
+        let mut bytes = Vec::with_capacity(ops.len() * 4);
+        for o in ops {
+            bytes.extend_from_slice(&o.to_le_bytes());
+        }
+        rec.splice(s..e, bytes);
+        rec[12..14].copy_from_slice(&(ops.len() as u16).to_le_bytes());
     }
-    rec.splice(s..e, bytes);
-    rec[12..14].copy_from_slice(&(ops.len() as u16).to_le_bytes());
 }
 
 /// `bam_cigar2rlen` of the in-memory CIGAR.

@@ -52,10 +52,12 @@ pub fn fill(record: &mut RecordBuf, reference: &[u8], header: &noodles::sam::Hea
         let len = op.len();
         match op.kind() {
             Kind::Match | Kind::SequenceMatch | Kind::SequenceMismatch => {
-                // Fast path: the whole op matches the reference (the common case).
+                // Fast path: the whole op matches the reference without reference `N`s
+                // (htslib `cram_decode_seq` treats reference `N` as a mismatch even vs query `N`).
                 if let (Some(q), Some(r)) =
                     (seq.get(qpos..qpos + len), reference.get(rpos..rpos + len))
                     && q.eq_ignore_ascii_case(r)
+                    && !r.iter().any(|&b| b == b'N' || b == b'n')
                 {
                     dist += len as u32;
                     qpos += len;
@@ -65,7 +67,7 @@ pub fn fill(record: &mut RecordBuf, reference: &[u8], header: &noodles::sam::Hea
                 for k in 0..len {
                     let q = seq.get(qpos + k).map(|b| b.to_ascii_uppercase());
                     match (q, rbase(rpos + k)) {
-                        (Some(q), Some(r)) if q == r => dist += 1,
+                        (Some(q), Some(r)) if q == r && r != b'N' => dist += 1,
                         (_, Some(r)) => {
                             push_u32(&mut md, dist);
                             md.push(r as char);

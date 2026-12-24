@@ -51,21 +51,24 @@ pub enum OpenError {
     Header,
 }
 
-/// The input and its `bgzf_check_EOF` verdict (taken before anything is read from it).
-fn open_stream(path: &str) -> io::Result<(Box<dyn Read + Send>, Option<bool>)> {
+/// The input and its open-time EOF state (taken before anything is read from it).
+fn open_stream(
+    path: &str,
+) -> io::Result<(Box<dyn Read + Send>, Option<crate::hts_log::OpenedEof>)> {
     if path == "-" {
-        let eof = crate::hts_log::check_eof_path(path);
+        let eof = crate::hts_log::check_eof_path(path).map(crate::hts_log::OpenedEof::Local);
         return Ok((Box::new(io::stdin()), eof));
     }
     if crate::remote::is_url(path) {
         let s = crate::io::open_stream(path)?;
-        return Ok((Box::new(s), None));
+        let eof = s.remote_eof().map(crate::hts_log::OpenedEof::Remote);
+        return Ok((Box::new(s), eof));
     }
     let mut f = crate::io::open_file(path).map_err(crate::hts_log::from_os)?;
     if f.metadata().is_ok_and(|m| m.is_dir()) {
         return Err(crate::hts_log::from_os(crate::hts_log::os_error(21)));
     }
-    let eof = crate::hts_log::check_eof(&mut f);
+    let eof = crate::hts_log::check_eof(&mut f).map(crate::hts_log::OpenedEof::Local);
     Ok((Box::new(f), eof))
 }
 
@@ -126,7 +129,7 @@ impl Input {
         let chained: Stream = io::Cursor::new(head).chain(stream);
         if is_bam {
             let workers = if threads > 1 { threads as i32 } else { 0 };
-            crate::hts_log::set_opened_eof(eof);
+            crate::hts_log::set_opened_eof_state(eof);
             let mut r = BgzfReader::with_read_thread(chained, workers);
             r.warn_if_eof_absent();
             let header = read_bam_header(&mut r).map_err(|e| {
@@ -152,6 +155,7 @@ impl Input {
             shared_reference: false,
         };
         let buffered: Box<dyn BufRead> = Box::new(BufReader::with_capacity(1 << 16, chained));
+        crate::hts_log::set_opened_eof_state(eof);
         let mut reader = AlignmentReader::from_reader(buffered, &opts).map_err(|e| {
             crate::hts_log::reference_open_failed(path, &e);
             OpenError::Open(e)

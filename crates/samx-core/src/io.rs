@@ -48,6 +48,15 @@ impl ByteStream {
             Self::Remote(_) => Ok(false),
         }
     }
+
+    /// End-of-stream EOF verifier for a remote stream (`None` for local files).
+    pub fn remote_eof(&self) -> Option<crate::hts_log::RemoteEof> {
+        match self {
+            Self::Local(_) => None,
+            #[cfg(feature = "remote")]
+            Self::Remote(r) => Some(r.remote_eof()),
+        }
+    }
 }
 
 impl Read for ByteStream {
@@ -446,6 +455,10 @@ pub struct AlignmentReader {
     sam_lines: u64,
     /// `--input-fmt-option filter=` ([`Self::set_filter`]).
     filter: Option<crate::filter::RecordFilter>,
+    /// Remote EOF verifier for CRAM inputs.
+    remote_eof: Option<crate::hts_log::RemoteEof>,
+    /// Whether remote CRAM EOF was already checked (avoids a duplicate warning in `Drop`).
+    remote_eof_checked: bool,
 }
 
 pub(crate) fn open_input(path: &str) -> io::Result<Input> {
@@ -460,8 +473,10 @@ pub(crate) fn open_input_send(path: &str) -> io::Result<Box<dyn BufRead + Send>>
     }
     if crate::remote::is_url(path) {
         let stream = open_stream(path)?;
-        // Avoid an extra suffix-Range round trip on every open; treat remote streams like pipes.
-        crate::hts_log::set_opened_eof(None);
+        // Verify the trailing BGZF/CRAM EOF marker at end-of-stream (no extra open-time request).
+        if let Some(re) = stream.remote_eof() {
+            crate::hts_log::set_opened_eof_remote(re);
+        }
         return Ok(Box::new(BufReader::with_capacity(1 << 16, stream)));
     }
     // The error keeps its errno but displays as `strerror` alone, as the commands print it
@@ -501,7 +516,8 @@ fn peekable(mut input: Input, n: usize) -> io::Result<Input> {
 /// EOF container.
 impl Drop for AlignmentReader {
     fn drop(&mut self) {
-        if let Inner::Cram(r) = &self.inner
+        if !self.remote_eof_checked
+            && let Inner::Cram(r) = &self.inner
             && (self.eof_warning || !r.read_any_container())
             && r.eof_marker_absent()
         {
@@ -511,6 +527,23 @@ impl Drop for AlignmentReader {
 }
 
 impl AlignmentReader {
+    fn check_cram_eof(&mut self, finished: bool) -> io::Result<()> {
+        if !finished || self.remote_eof_checked {
+            return Ok(());
+        }
+        let Inner::Cram(r) = &self.inner else {
+            return Ok(());
+        };
+        if !r.eof_marker_absent() {
+            return Ok(());
+        }
+        if let Some(re) = self.remote_eof.clone() {
+            self.remote_eof_checked = true;
+            crate::hts_log::check_remote_missing_eof(&re, true)?;
+        }
+        Ok(())
+    }
+
     /// Open `path` (`-` for stdin) and detect its format from magic bytes.
     /// A `file##idx##index` name opens `file` (htslib `hts_open` drops the index part).
     pub fn open(path: &str, opts: &ReaderOptions) -> io::Result<Self> {
@@ -523,12 +556,13 @@ impl AlignmentReader {
             .map_err(crate::hts_log::from_os)
             .inspect_err(|e| crate::hts_log::open_failed_io(path, e))?;
         if let Some(e) = crate::hts_log::cram_v4_open_failure(path, head) {
+            crate::hts_log::take_opened_eof_state();
             return Err(e);
         }
         let r = Self::from_reader(input, opts);
-        // The EOF verdict of this file belongs to its BGZF reader (taken there), not to whatever
+        // The EOF verdict of this file belongs to its reader (taken there), not to whatever
         // reader is built next.
-        crate::hts_log::take_opened_eof();
+        crate::hts_log::take_opened_eof_state();
         let mut r = r.inspect_err(|e| crate::hts_log::reference_open_failed(path, e))?;
         r.set_name_prefix(path);
         Ok(r)
@@ -557,12 +591,16 @@ impl AlignmentReader {
 
     /// Wrap an already-open input (used by fuzzing and tests).
     pub fn from_reader(input: Box<dyn BufRead>, opts: &ReaderOptions) -> io::Result<Self> {
+        // Consume any pending open-time EOF context up front so it can never leak across formats
+        // or early error returns.
+        let opened_eof = crate::hts_log::take_opened_eof_state();
         // htslib peeks up to 1024 bytes (`hpeek` waits for them); a pipe may deliver less per
         // read.
         let mut input = peekable(input, PEEK)?;
         let head = input.fill_buf()?;
         let empty = head.is_empty();
         let mut header_refs = None;
+        let mut remote_eof = None;
         let (inner, format) = if head.starts_with(b"CRAM") {
             let (repo, refs) = crate::cram_ref::repository(opts.reference.as_deref())?;
             header_refs = Some(refs.shared(opts.shared_reference));
@@ -570,6 +608,9 @@ impl AlignmentReader {
                 .set_reference_sequence_repository(repo)
                 .build_from_reader(input);
             r.set_minimal_decoding(opts.minimal);
+            if let Some(crate::hts_log::OpenedEof::Remote(re)) = opened_eof {
+                remote_eof = Some(re);
+            }
             (Inner::Cram(r), Format::Cram)
         } else if crate::index::bgzf::check_header(head) == Some(false) {
             // Plain (non-BGZF) gzip: htslib reads FASTQ/FASTA through zlib.
@@ -592,7 +633,8 @@ impl AlignmentReader {
         } else if head.starts_with(&[0x1f, 0x8b]) {
             // htslib's BGZF reader semantics with libdeflate (much faster than inflating with
             // noodles' flate2 backend).
-            let bgzf_reader = BgzfReader::with_threads(input, opts.threads.min(64) as i32);
+            let mut bgzf_reader = BgzfReader::with_threads(input, opts.threads.min(64) as i32);
+            bgzf_reader.set_opened_eof(opened_eof);
             return Self::from_bgzf(bgzf_reader, opts);
         } else if let Some(kind) = crate::fastq::detect(head) {
             Self::fastx(input, kind, false)
@@ -613,6 +655,8 @@ impl AlignmentReader {
             filter: None,
             empty,
             sam_lines: 0,
+            remote_eof,
+            remote_eof_checked: false,
         })
     }
 
@@ -646,6 +690,8 @@ impl AlignmentReader {
             filter: None,
             empty: false,
             sam_lines: 0,
+            remote_eof: None,
+            remote_eof_checked: false,
         })
     }
 
@@ -874,16 +920,19 @@ impl AlignmentReader {
             };
             Ok((tid, mtid, flags.bits(), mapq))
         };
-        if self.threads > 0 {
-            return for_each_cram_core_threaded(r, header, self.threads, &extract, f).map(Some);
-        }
-        let mut done = true;
-        r.for_each_record_core(header, |rec| {
-            let (tid, mtid, bits, mapq) = extract(rec)?;
-            let more = f(tid, mtid, bits, mapq)?;
-            done &= more;
-            Ok(more)
-        })?;
+        let done = if self.threads > 0 {
+            for_each_cram_core_threaded(r, header, self.threads, &extract, f)?
+        } else {
+            let mut done = true;
+            r.for_each_record_core(header, |rec| {
+                let (tid, mtid, bits, mapq) = extract(rec)?;
+                let more = f(tid, mtid, bits, mapq)?;
+                done &= more;
+                Ok(more)
+            })?;
+            done
+        };
+        self.check_cram_eof(done)?;
         Ok(Some(done))
     }
 
@@ -918,8 +967,8 @@ impl AlignmentReader {
             }
         };
         let skip_tags = self.cram_skip_tags && !self.minimal;
-        if self.threads > 0 {
-            return crate::raw::cram::for_each_threaded(
+        let done = if self.threads > 0 {
+            crate::raw::cram::for_each_threaded(
                 r,
                 header,
                 self.minimal,
@@ -928,37 +977,39 @@ impl AlignmentReader {
                 &self.cram_prefix,
                 self.threads,
                 f,
-            )
-            .map(Some);
-        }
-        let mut conv = crate::raw::cram::CramRaw::new(header, self.minimal, &self.cram_prefix);
-        if !self.cram_md {
-            conv = conv.without_md_nm();
-        }
-        let mut done = true;
-        if skip_tags {
-            let mut conv = conv.without_md_nm();
-            let repo = r.reference_sequence_repository().clone();
-            let mut container = noodles::cram::io::reader::Container::default();
-            let mut visit = |rec: &noodles::cram::Record<'_>| {
-                let more = f(conv.encode(rec)?)?;
-                done &= more;
-                Ok(more)
-            };
-            while r.read_container(&mut container)? != 0 {
-                if !noodles::cram::io::reader::visit_container_without_tags(
-                    header, &container, &repo, &mut visit,
-                )? {
-                    break;
-                }
+            )?
+        } else {
+            let mut conv = crate::raw::cram::CramRaw::new(header, self.minimal, &self.cram_prefix);
+            if !self.cram_md {
+                conv = conv.without_md_nm();
             }
-            return Ok(Some(done));
-        }
-        r.for_each_record(header, |rec| {
-            let more = f(conv.encode(rec)?)?;
-            done &= more;
-            Ok(more)
-        })?;
+            let mut done = true;
+            if skip_tags {
+                let mut conv = conv.without_md_nm();
+                let repo = r.reference_sequence_repository().clone();
+                let mut container = noodles::cram::io::reader::Container::default();
+                let mut visit = |rec: &noodles::cram::Record<'_>| {
+                    let more = f(conv.encode(rec)?)?;
+                    done &= more;
+                    Ok(more)
+                };
+                while r.read_container(&mut container)? != 0 {
+                    if !noodles::cram::io::reader::visit_container_without_tags(
+                        header, &container, &repo, &mut visit,
+                    )? {
+                        break;
+                    }
+                }
+            } else {
+                r.for_each_record(header, |rec| {
+                    let more = f(conv.encode(rec)?)?;
+                    done &= more;
+                    Ok(more)
+                })?;
+            }
+            done
+        };
+        self.check_cram_eof(done)?;
         Ok(Some(done))
     }
 
@@ -1166,10 +1217,14 @@ impl AlignmentReader {
                 if !self.cram_md {
                     conv = conv.without_md_nm();
                 }
+                let mut done = true;
                 r.for_each_record(header, |rec| {
                     crate::raw::cram::decode_buf(conv.encode(rec)?, &mut record)?;
-                    f(&record)
+                    let more = f(&record)?;
+                    done &= more;
+                    Ok(more)
                 })?;
+                self.check_cram_eof(done)?;
             }
             Inner::Fastx(r) => {
                 let mut raw = Vec::new();

@@ -28,7 +28,6 @@ use plp::{Client, Fetch, I_REV, Item, Out, Plp, Read};
 use samx_core::faidx::Faidx;
 use samx_core::faidx::index::Format as FaFormat;
 use samx_core::header::Header;
-use samx_core::io::Format;
 use samx_core::pileup::bam::Bam;
 use samx_core::pileup::input::{Input, InputOpts, Itr, OpenError};
 use samx_core::region::{self, Region};
@@ -561,7 +560,9 @@ pub(crate) fn run_threads(args: &[String], extra: usize, workers: usize) -> Resu
         .find(|(n, _)| n.eq_ignore_ascii_case("decode_md"))
         .is_some_and(|(_, v)| atoi(v) == 0);
     let in_opts = InputOpts {
-        reference: ga.input_reference(),
+        reference: ga
+            .input_reference()
+            .or_else(|| opts.ref_fn.as_deref().map(std::path::PathBuf::from)),
         threads: if ga.threads_given {
             usize::try_from(ga.nthreads).unwrap_or(0)
         } else {
@@ -2049,46 +2050,6 @@ fn append_cons(
     0
 }
 
-/// For each reference, whether `sam_itr_queryi(idx, tid, 0, HTS_POS_MAX)` is finished at once
-/// (the index has no data for it).
-fn whole_finished(fname: &str, fmt: Format, n: usize) -> Vec<bool> {
-    match fmt {
-        Format::Cram => {
-            let mut has = vec![false; n];
-            if let Some(p) = region::find_index(fname, ".crai")
-                && let Ok(idx) = noodles::cram::crai::fs::read(&p)
-            {
-                for r in &idx {
-                    if let Some(t) = r.reference_sequence_id()
-                        && t < n
-                    {
-                        has[t] = true;
-                    }
-                }
-            }
-            has.into_iter().map(|x| !x).collect()
-        }
-        _ => match samx_core::rawbam::load_index(fname, None) {
-            Ok(idx) => {
-                let n_idx = idx.reference_sequences().count();
-                (0..n)
-                    .map(|t| {
-                        t >= n_idx
-                            || samx_core::rawbam::query_chunks(
-                                idx.as_ref(),
-                                t,
-                                0,
-                                HTS_POS_MAX as u64,
-                            )
-                            .map_or(true, |c| c.is_empty())
-                    })
-                    .collect()
-            }
-            Err(_) => vec![true; n],
-        },
-    }
-}
-
 /// One output unit of `pileup_loop_parallel`, in output order.
 enum Unit {
     /// A reference without data, printed whole with `-aa`.
@@ -2123,7 +2084,6 @@ fn parallel(
 
     // Worker inputs and shared reference handle, opened up front as samtools does.
     let mut workers: Vec<(Input, RefCache)> = Vec::with_capacity(nthreads);
-    let fmt = inp0.format;
     let mut first = Some(inp0);
     for _ in 0..nthreads {
         let inp = match first.take() {
@@ -2189,7 +2149,7 @@ fn parallel(
             add_blocks(&mut units, region_name(chr, start, end), chr, start, end);
         }
     } else {
-        let fin = whole_finished(fname, fmt, nt as usize);
+        let fin = workers[0].0.empty_refs().ok_or(Fail::Failed)?;
         for chr in 0..nt {
             if fin[chr as usize] {
                 if o.all_bases > 1 {

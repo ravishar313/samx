@@ -338,6 +338,9 @@ pub(super) fn try_run(
         .as_deref()
         .is_some_and(|f| !f.is_empty() && f != "-");
     let eligible = reader.format() == Format::Bam
+        && s.fn_in != samx_core::io::STDIO
+        && !s.fn_in.starts_with("/dev/fd/")
+        && !s.fn_in.starts_with("/proc/self/fd/")
         && matches!(spec.kind, OutKind::Bam)
         && spec.header
         && spec.level != Some(0)

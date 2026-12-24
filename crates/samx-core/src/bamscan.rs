@@ -43,6 +43,8 @@ impl Pool {
 struct Batch {
     buf: Vec<u8>,
     len: usize,
+    /// Whether the last BGZF block in this batch inflated to 0 bytes (an EOF marker).
+    last_empty: bool,
 }
 
 type Done = io::Result<Batch>;
@@ -70,6 +72,7 @@ fn inflate_batch(
 ) -> Done {
     let (mut off, mut total) = (0usize, 0usize);
     let mut address = start;
+    let mut last_empty = false;
     for &l in lens {
         let n = inflate_block(
             decomp,
@@ -77,6 +80,7 @@ fn inflate_batch(
             &mut out[total..total + MAX_BLOCK_SIZE],
             address,
         )?;
+        last_empty = n == 0;
         total += n;
         off += l;
         address += l as u64;
@@ -84,6 +88,7 @@ fn inflate_batch(
     Ok(Batch {
         buf: out,
         len: total,
+        last_empty,
     })
 }
 
@@ -188,6 +193,12 @@ pub struct BamScanner {
     out_pool: Arc<Pool>,
     /// Blocks are inflated by a thread pool (`-@`): htslib logs failures differently.
     mt: bool,
+    /// Whether the most recently inflated BGZF block was empty (an EOF marker).
+    last_block_empty: bool,
+    /// Remote stream EOF verifier (checked when reaching physical end-of-stream).
+    remote_eof: Option<crate::hts_log::RemoteEof>,
+    /// Whether the remote EOF check has already run.
+    remote_eof_checked: bool,
 }
 
 impl BamScanner {
@@ -203,16 +214,40 @@ impl BamScanner {
                 pos,
                 threads,
             },
-            cur: Some(Batch { buf: first, len }),
+            cur: Some(Batch {
+                buf: first,
+                len,
+                last_empty: len == 0,
+            }),
             off: 0,
             out_pool: Arc::new(Pool::default()),
             mt: false,
+            last_block_empty: len == 0,
+            remote_eof: None,
+            remote_eof_checked: false,
         }
     }
 
     /// Whether htslib has a thread pool on this input: its BGZF failure messages differ.
     pub fn set_mt(&mut self, mt: bool) {
         self.mt = mt;
+    }
+
+    /// Attach a remote EOF verifier checked when this scanner reaches physical end-of-stream.
+    pub fn set_remote_eof(&mut self, remote_eof: Option<crate::hts_log::RemoteEof>) {
+        self.remote_eof = remote_eof;
+    }
+
+    fn finish_eof(&mut self) -> io::Result<()> {
+        self.src = Source::Done;
+        if !self.remote_eof_checked
+            && !self.last_block_empty
+            && let Some(re) = self.remote_eof.as_ref()
+        {
+            self.remote_eof_checked = true;
+            crate::hts_log::check_remote_missing_eof(re, false)?;
+        }
+        Ok(())
     }
 
     /// Spawn the reader and workers (or set up inline inflation).
@@ -258,8 +293,8 @@ impl BamScanner {
     /// The next inflated batch, `None` at EOF.
     fn next_batch(&mut self) -> io::Result<Option<Batch>> {
         self.start();
-        match &mut self.src {
-            Source::Pending { .. } | Source::Done => Ok(None),
+        let res = match &mut self.src {
+            Source::Pending { .. } | Source::Done => return Ok(None),
             Source::Threaded(rx) => match rx.recv() {
                 Ok(Msg::Batch(r)) => match r.recv() {
                     Ok(done) => done.map(Some),
@@ -277,6 +312,7 @@ impl BamScanner {
                 let mut out = self.out_pool.get();
                 let mut total = 0;
                 let mut blocks = 0;
+                let mut last_empty = false;
                 while blocks < BATCH_BLOCKS {
                     let n = read_raw_block(inner, *pos, &mut raw[..])?;
                     if n == 0 {
@@ -288,18 +324,31 @@ impl BamScanner {
                         &mut out[total..total + MAX_BLOCK_SIZE],
                         *pos,
                     )?;
+                    last_empty = c == 0;
                     *pos += n as u64;
                     total += c;
                     blocks += 1;
                 }
                 if blocks == 0 {
                     self.out_pool.put(out);
-                    return Ok(None);
+                    Ok(None)
+                } else {
+                    Ok(Some(Batch {
+                        buf: out,
+                        len: total,
+                        last_empty,
+                    }))
                 }
-                Ok(Some(Batch {
-                    buf: out,
-                    len: total,
-                }))
+            }
+        }?;
+        match res {
+            Some(batch) => {
+                self.last_block_empty = batch.last_empty;
+                Ok(Some(batch))
+            }
+            None => {
+                self.finish_eof()?;
+                Ok(None)
             }
         }
     }

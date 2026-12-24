@@ -297,6 +297,9 @@ pub fn adjust_tags(
         return Ok(());
     }
     let start = rb::aux_off(rec);
+    // Preserve SAMv1 §4.2.2 `CG:B,I` long-CIGAR backing tag (htslib unpacks it into `bam1_t`
+    // before tag filtering and re-emits it on write).
+    let has_long_cigar = samx_core::sort::record::has_cg_cigar(rec);
     let mut out = Vec::with_capacity(rec.len() - start);
     let mut s = start;
     while s < rec.len() {
@@ -308,10 +311,12 @@ pub fn adjust_tags(
             return Err(());
         };
         let tag = [rec[s], rec.get(s + 1).copied().unwrap_or(0)];
-        let take = match keep {
-            Some(k) => k.contains(&tag),
-            None => !remove.is_some_and(|r| r.contains(&tag)),
-        };
+        let is_long_cg = has_long_cigar && &tag == b"CG" && rec.get(s + 2) == Some(&b'B');
+        let take = is_long_cg
+            || match keep {
+                Some(k) => k.contains(&tag),
+                None => !remove.is_some_and(|r| r.contains(&tag)),
+            };
         if take {
             out.extend_from_slice(&rec[s..e]);
         }
