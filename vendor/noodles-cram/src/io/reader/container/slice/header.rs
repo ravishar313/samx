@@ -7,14 +7,15 @@ use crate::{
         slice::Header,
     },
     io::reader::{
-        container::read_block_as_with,
+        container::block::read_block_as_with_opts,
         num::{read_itf8, read_itf8_as, read_ltf8_as},
     },
 };
 
-/// samx patch: `legacy` is CRAM 2.x (no block CRC32, an ITF8 record counter).
-pub(super) fn read_header(src: &mut &[u8], legacy: bool) -> io::Result<Header> {
-    let block = read_block_as_with(src, ContentType::SliceHeader, legacy)?;
+/// samx patch: `legacy` is CRAM 2.x (no block CRC32, an ITF8 record counter); `ignore_crc32`
+/// skips block CRC32 verification under `CRAM_OPT_IGNORE_MD5`.
+pub(super) fn read_header(src: &mut &[u8], legacy: bool, ignore_crc32: bool) -> io::Result<Header> {
+    let block = read_block_as_with_opts(src, ContentType::SliceHeader, legacy, ignore_crc32)?;
     let buf = block.decode()?;
     read_header_inner(&mut &buf[..], legacy)
 }

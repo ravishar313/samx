@@ -62,12 +62,14 @@ where
 
             let (core_data_src, external_data_srcs) = slice.decode_blocks()?;
 
-            let records = slice.records(
-                self.reader.reference_sequence_repository.clone(),
+            let records = slice.records_with(
+                Some(self.reader.reference_sequence_repository.clone()),
                 self.header,
                 &compression_header,
                 &core_data_src,
                 &external_data_srcs,
+                super::container::slice::reader::Skip::default(),
+                self.reader.ignore_md5,
             )?;
 
             for record in &records {
@@ -100,6 +102,7 @@ where
         container,
         &reader.reference_sequence_repository,
         reader.minimal,
+        reader.ignore_md5,
         f,
     )
 }
@@ -118,7 +121,37 @@ pub fn visit_container_with<F>(
 where
     F: FnMut(&crate::Record<'_>) -> io::Result<bool>,
 {
-    visit_container_with_dyn(header, container, reference_sequence_repository, minimal, f)
+    visit_container_with_dyn(
+        header,
+        container,
+        reference_sequence_repository,
+        minimal,
+        false,
+        f,
+    )
+}
+
+/// samx patch: [`visit_container_with`] with configurable `ignore_md5`.
+#[inline]
+pub fn visit_container_with_ignore_md5<F>(
+    header: &sam::Header,
+    container: &Container,
+    reference_sequence_repository: &fasta::Repository,
+    minimal: bool,
+    ignore_md5: bool,
+    f: &mut F,
+) -> io::Result<bool>
+where
+    F: FnMut(&crate::Record<'_>) -> io::Result<bool>,
+{
+    visit_container_with_dyn(
+        header,
+        container,
+        reference_sequence_repository,
+        minimal,
+        ignore_md5,
+        f,
+    )
 }
 
 fn visit_container_with_dyn(
@@ -126,6 +159,7 @@ fn visit_container_with_dyn(
     container: &Container,
     reference_sequence_repository: &fasta::Repository,
     minimal: bool,
+    ignore_md5: bool,
     mut f: &mut dyn FnMut(&crate::Record<'_>) -> io::Result<bool>,
 ) -> io::Result<bool> {
     if minimal {
@@ -139,12 +173,14 @@ fn visit_container_with_dyn(
 
         let (core_data_src, external_data_srcs) = slice.decode_blocks()?;
 
-        let records = slice.records(
-            reference_sequence_repository.clone(),
+        let records = slice.records_with(
+            Some(reference_sequence_repository.clone()),
             header,
             &compression_header,
             &core_data_src,
             &external_data_srcs,
+            super::container::slice::reader::Skip::default(),
+            ignore_md5,
         )?;
 
         if !records.for_each_consume(&mut f)? {
@@ -183,13 +219,35 @@ pub fn visit_container_without_tags<F>(
 where
     F: FnMut(&crate::Record<'_>) -> io::Result<bool>,
 {
-    visit_container_without_tags_dyn(header, container, reference_sequence_repository, f)
+    visit_container_without_tags_dyn(header, container, reference_sequence_repository, false, f)
+}
+
+/// samx patch: [`visit_container_without_tags`] with configurable `ignore_md5`.
+#[inline]
+pub fn visit_container_without_tags_ignore_md5<F>(
+    header: &sam::Header,
+    container: &Container,
+    reference_sequence_repository: &fasta::Repository,
+    ignore_md5: bool,
+    f: &mut F,
+) -> io::Result<bool>
+where
+    F: FnMut(&crate::Record<'_>) -> io::Result<bool>,
+{
+    visit_container_without_tags_dyn(
+        header,
+        container,
+        reference_sequence_repository,
+        ignore_md5,
+        f,
+    )
 }
 
 fn visit_container_without_tags_dyn(
     header: &sam::Header,
     container: &Container,
     reference_sequence_repository: &fasta::Repository,
+    ignore_md5: bool,
     mut f: &mut dyn FnMut(&crate::Record<'_>) -> io::Result<bool>,
 ) -> io::Result<bool> {
     let compression_header = container.compression_header()?;
@@ -205,6 +263,7 @@ fn visit_container_without_tags_dyn(
             &core_data_src,
             &external_data_srcs,
             skip,
+            ignore_md5,
         )?;
 
         if !records.for_each_consume(&mut f)? {

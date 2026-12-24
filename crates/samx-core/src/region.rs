@@ -701,6 +701,10 @@ pub struct IndexedReader {
     header: Option<Header>,
     /// CRAM: generate `MD`/`NM` on decode (htslib `CRAM_OPT_DECODE_MD`).
     cram_md: bool,
+    /// CRAM: skip slice reference MD5 validation (htslib `CRAM_OPT_IGNORE_MD5`).
+    cram_ignore_md5: bool,
+    /// Explicit CRAM generated-read-name prefix override (`--input-fmt-option name_prefix=...`).
+    cram_prefix_override: Option<Vec<u8>>,
     /// `--input-fmt-option filter=` ([`Self::set_filter`]).
     filter: Option<crate::filter::RecordFilter>,
 }
@@ -773,6 +777,8 @@ impl IndexedReader {
                 kind: Kind::Htsget,
                 header: known.cloned(),
                 cram_md: true,
+                cram_ignore_md5: false,
+                cram_prefix_override: None,
                 filter: None,
             });
         }
@@ -843,6 +849,8 @@ impl IndexedReader {
             kind,
             header,
             cram_md: true,
+            cram_ignore_md5: false,
+            cram_prefix_override: None,
             filter: None,
         })
     }
@@ -850,6 +858,23 @@ impl IndexedReader {
     /// htslib `CRAM_OPT_DECODE_MD` off: CRAM records come without generated `MD`/`NM` tags.
     pub fn set_decode_md(&mut self, on: bool) {
         self.cram_md = on;
+    }
+
+    /// Skip CRAM slice reference MD5 validation (`--input-fmt-option ignore_md5=1`).
+    pub fn set_ignore_md5(&mut self, on: bool) {
+        self.cram_ignore_md5 = on;
+        if let Kind::Cram { reader, .. } = &mut self.kind {
+            reader.set_ignore_md5(on);
+        }
+    }
+
+    /// Override CRAM generated read-name prefix (`--input-fmt-option name_prefix=...`).
+    pub fn set_raw_name_prefix(&mut self, prefix: &[u8]) {
+        let p = prefix[..prefix.len().min(254 - 21)].to_vec();
+        if let Kind::Cram { prefix: cur, .. } = &mut self.kind {
+            *cur = p.clone();
+        }
+        self.cram_prefix_override = Some(p);
     }
 
     /// Apply `--input-fmt-option filter=` to every query, as `sam_itr_next` does: rejected
@@ -1155,6 +1180,11 @@ impl IndexedReader {
     ) -> io::Result<bool> {
         let n_targets = header.parsed().reference_sequences().len() as i32;
         let mut reader = AlignmentReader::open(&self.path, &self.opts)?;
+        reader.set_decode_md(self.cram_md);
+        reader.set_ignore_md5(self.cram_ignore_md5);
+        if let Some(p) = &self.cram_prefix_override {
+            reader.set_raw_name_prefix(p);
+        }
         reader.read_header()?;
         if let Some(done) = reader.for_each_raw_cram_dyn(header.parsed(), f)? {
             return Ok(done);
@@ -1233,7 +1263,9 @@ impl IndexedReader {
                 for s in spans {
                     // htslib clamps to the index's addressable range (`reg2bins`); a start past
                     // it finds nothing. noodles rejects such bounds instead.
-                    let max = 1u64 << (u32::from(index.min_shift()) + 3 * u32::from(index.depth()));
+                    let shift = u32::from(index.min_shift())
+                        .saturating_add(3u32.saturating_mul(u32::from(index.depth())));
+                    let max = if shift >= 63 { POS_MAX } else { 1u64 << shift };
                     if s.beg >= max {
                         continue;
                     }
@@ -1357,6 +1389,10 @@ impl IndexedReader {
                     let url = htsget_region_url(&self.path, &name, Some(s.beg), end);
                     let mut r = AlignmentReader::open(&url, &self.opts)?;
                     r.set_decode_md(self.cram_md);
+                    r.set_ignore_md5(self.cram_ignore_md5);
+                    if let Some(p) = &self.cram_prefix_override {
+                        r.set_raw_name_prefix(p);
+                    }
                     let _ = r.read_header()?;
                     let mut stopped = false;
                     r.for_each_record_dyn(header.parsed(), &mut |rec| {
@@ -1393,6 +1429,11 @@ impl IndexedReader {
         f: &mut dyn FnMut(&RecordBuf) -> io::Result<bool>,
     ) -> io::Result<()> {
         let mut reader = AlignmentReader::open(&self.path, &self.opts)?;
+        reader.set_decode_md(self.cram_md);
+        reader.set_ignore_md5(self.cram_ignore_md5);
+        if let Some(p) = &self.cram_prefix_override {
+            reader.set_raw_name_prefix(p);
+        }
         reader.read_header()?;
         reader.for_each_record_dyn(header.parsed(), f)
     }
@@ -1440,6 +1481,10 @@ impl IndexedReader {
                 let url = htsget_region_url(&self.path, "*", None, None);
                 let mut reader = AlignmentReader::open(&url, &self.opts)?;
                 reader.set_decode_md(self.cram_md);
+                reader.set_ignore_md5(self.cram_ignore_md5);
+                if let Some(p) = &self.cram_prefix_override {
+                    reader.set_raw_name_prefix(p);
+                }
                 let _ = reader.read_header()?;
                 let mut stop = false;
                 reader.for_each_record_dyn(header.parsed(), &mut |r| {
@@ -1720,12 +1765,14 @@ fn cram_spans_raw_threaded(
 ) -> io::Result<bool> {
     let parsed = header.parsed();
     let decode_repo = reader.reference_sequence_repository().clone();
+    let ignore_md5 = reader.ignore_md5();
     let t = crate::raw::cram::Threads {
         header: parsed,
         decode_repo: &decode_repo,
         minimal,
         skip_tags: false,
         md_nm,
+        ignore_md5,
         prefix,
         workers: threads,
     };
@@ -1845,7 +1892,9 @@ fn bam_chunks(index: &BamIndex, spans: &[Span]) -> io::Result<Vec<(u64, u64, usi
     for (k, s) in spans.iter().enumerate() {
         // htslib clamps to the index's addressable range (`reg2bins`); a start past it finds
         // nothing. noodles rejects such bounds instead.
-        let max = 1u64 << (u32::from(index.min_shift()) + 3 * u32::from(index.depth()));
+        let shift = u32::from(index.min_shift())
+            .saturating_add(3u32.saturating_mul(u32::from(index.depth())));
+        let max = if shift >= 63 { POS_MAX } else { 1u64 << shift };
         if s.beg >= max {
             continue;
         }
@@ -1951,6 +2000,27 @@ fn skip_exact(buf: &[u8], off: &mut usize, n: usize) -> io::Result<()> {
     Ok(())
 }
 
+/// Validate CSI `(min_shift, depth)` geometry with checked arithmetic so corrupt CSI headers
+/// cannot overflow `1u64 << (min_shift + 3 * depth)`, `bin_first(depth + 1)`, or `pos >> min_shift`.
+fn validate_csi_geometry(min_shift: i32, depth: i32) -> io::Result<()> {
+    let min_shift = u32::try_from(min_shift)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "negative CSI min_shift"))?;
+    let depth = u32::try_from(depth)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "negative CSI depth"))?;
+    let bin_bits = depth.checked_add(1).and_then(|d| d.checked_mul(3));
+    let span_bits = depth.checked_mul(3).and_then(|d| d.checked_add(min_shift));
+    if min_shift >= 64
+        || bin_bits.is_none_or(|b| b >= usize::BITS)
+        || span_bits.is_none_or(|s| s >= 63)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid CSI geometry (min_shift={min_shift}, depth={depth})"),
+        ));
+    }
+    Ok(())
+}
+
 /// Validate CSI header and bin/chunk counts against remaining payload bytes so `noodles_csi`
 /// cannot allocate gigabytes from a crafted count.
 fn validate_csi_counts(buf: &[u8]) -> io::Result<()> {
@@ -1961,8 +2031,9 @@ fn validate_csi_counts(buf: &[u8]) -> io::Result<()> {
         ));
     }
     let mut off = 4;
-    let _min_shift = read_i32_le(buf, &mut off)?;
-    let _depth = read_i32_le(buf, &mut off)?;
+    let min_shift = read_i32_le(buf, &mut off)?;
+    let depth = read_i32_le(buf, &mut off)?;
+    validate_csi_geometry(min_shift, depth)?;
     let l_aux = usize::try_from(read_i32_le(buf, &mut off)?)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "negative CSI aux length"))?;
     if l_aux > 0 {
@@ -2136,7 +2207,8 @@ impl BamIndex {
         use csi::binning_index::ReferenceSequence as _;
         let (min_shift, n_lvls) = (u32::from(self.min_shift()), u32::from(self.depth()));
         let n_bins = bin_first(n_lvls + 1);
-        let maxpos = 1u64 << (min_shift + 3 * n_lvls);
+        let shift = min_shift.saturating_add(3u32.saturating_mul(n_lvls));
+        let maxpos = if shift >= 63 { POS_MAX } else { 1u64 << shift };
         // The bins of `tid`: (exists with chunks?, first chunk start, loff) by bin number.
         let lookup = |bin: usize| -> Option<(Option<u64>, u64)> {
             let first = |b: &csi::binning_index::index::reference_sequence::Bin| {
@@ -2177,7 +2249,7 @@ impl BamIndex {
             return none;
         }
         let unmapped = meta.map_or(1, |m| m.unmapped_record_count());
-        let rel_off = (beg >> min_shift) as usize;
+        let rel_off = beg.checked_shr(min_shift).unwrap_or(0) as usize;
 
         // min_off: the lowest-level bin holding `beg`, else its left siblings, else parents.
         let mut bin = bin_first(n_lvls) + rel_off;
@@ -2227,7 +2299,8 @@ impl BamIndex {
         // max_off: the first chunk of the next existing bin to the right of `end`.
         let mut max_off = u64::MAX;
         if end <= maxpos {
-            let mut bin = bin_first(n_lvls) + ((end - 1) >> min_shift) as usize + 1;
+            let mut bin =
+                bin_first(n_lvls) + (end - 1).checked_shr(min_shift).unwrap_or(0) as usize + 1;
             if bin >= n_bins {
                 bin = 0;
             }
