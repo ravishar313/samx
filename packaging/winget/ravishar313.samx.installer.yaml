@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.28.0.schema.json
 
 PackageIdentifier: ravishar313.samx
-PackageVersion: 0.3.1
+PackageVersion: 0.3.2
 InstallerType: zip
 NestedInstallerType: portable
 NestedInstallerFiles:
@@ -9,8 +9,8 @@ NestedInstallerFiles:
     PortableCommandAlias: samx
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/ravishar313/samx/releases/download/v0.3.1/samx-x86_64-pc-windows-msvc.zip
-    InstallerSha256: E2DD9DDB00092F250D79089E72EBE03F39A48C3895AF67F7CE382CCE4EFABE3C
-ReleaseDate: 2026-12-19
+    InstallerUrl: https://github.com/ravishar313/samx/releases/download/v0.3.2/samx-x86_64-pc-windows-msvc.zip
+    InstallerSha256: 632DD7A89CCD07920A8D49B6A9C3531C688F0D38F6BB012D80F6416DAC502769
+ReleaseDate: 2026-12-24
 ManifestType: installer
 ManifestVersion: 1.28.0

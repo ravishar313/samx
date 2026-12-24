@@ -1,7 +1,7 @@
 # Note: Bioconda does not build Windows packages (skip: true # [win]).
 # For native win-64 conda packages, use the conda-forge recipe in packaging/conda-forge/.
 {% set name = "samx" %}
-{% set version = "0.3.1" %}
+{% set version = "0.3.2" %}
 
 package:
   name: {{ name }}
@@ -9,7 +9,7 @@ package:
 
 source:
   url: https://github.com/ravishar313/{{ name }}/archive/refs/tags/v{{ version }}.tar.gz
-  sha256: 7879766a7af6c2543a92932109028741225044b22f594a91b637884d94d03505
+  sha256: d10da74203b1ed290035e7285501d8d07d97dfc01455b3c7dff4bf126b52ab4a
 
 build:
   number: 0
