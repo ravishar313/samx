@@ -5,6 +5,16 @@ All notable changes to `samx` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3]
+
+Performance release for `sort -n`, `bedcov`, BGZF I/O, and `fastq` (co-authored with @joedzado, #17, #47).
+
+### Performance
+- **Parallel mergesort & inline-name `sort -n`**: parallel bottom-up `ks_mergesort` (replaying exact serial stability order, with parallel cut merges for strict weak orders) and cache-friendly inline-name `sort -n` with shared-prefix stripping — `sort -n` (`large-coord-to-name`) at 4t drops from `6.05 s` to `3.46 s` (`1.89×` faster than `samtools 1.25` at matched 4t; `4.34 s` / `5.9×` at default threads), and `sort` (`large-spill-coord`) drops from `5.07 s` to `4.18 s` (`5.7×` at default threads).
+- **Seeking BGZF block cache (`bedcov` & multi-region queries)**: 384-block (`24 MiB` max per reader) inflated-block cache activated from the second seek with lazy stream seeks and read-ahead pipeline harvest — `bedcov` reaches `2.04 s` (1t, `9.0×` vs `samtools 1.25`) / `1.49 s` (default threads, `12.3×`) on `2m-win100-two-files` and `1.05 s` (`8.6×`) on 11.3 GB `hg002-win100-Q20` while keeping peak RSS under `86 MiB`.
+- **BGZF read/write main-thread helping**: consuming/writing threads help inflate/compress queued blocks when workers are busy without adding extra threads (preserving `v0.3.1`'s `-@ N` thread budget) — speeds up `markdup` (`2.83 s` / `6.9×`), `fixmate` (`2.63 s` at 4t), `merge` (`2.29 s` at 4t), `flagstat` (`0.178 s` at 4t), `index`, and restores `fastq` `.fq.gz` 4t below `1.0×` (`0.94×` vs `samtools`).
+- **SIMD `fastq`/`fasta` sequence unpacking**: reuses `raw::sam::expand_seq` (AVX2/NEON) for forward sequences and adds NEON reverse-complement unpacking (`unpack_rc_wide`).
+
 ## [0.3.2]
 
 Scientific data-integrity, unified remote I/O, genomics robustness, and non-circular verification release (#38, #39, #41, #42).
