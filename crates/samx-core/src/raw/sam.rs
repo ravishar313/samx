@@ -92,7 +92,7 @@ pub fn push_seq(rec: &[u8], out: &mut Vec<u8>) {
 }
 
 #[inline]
-fn expand_seq(seq: &[u8], dest: &mut [u8]) {
+pub fn expand_seq(seq: &[u8], dest: &mut [u8]) {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let (seq, dest) = if dest.len() >= 32 && simd::enabled() {
         let count = dest.len() / 32 * 32;
