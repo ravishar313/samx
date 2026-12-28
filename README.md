@@ -2,6 +2,8 @@
 
 **A fast, single-binary, drop-in replacement for `samtools 1.25` — written in Rust, running natively on Windows, macOS, and Linux.**
 
+![samx overview](https://raw.githubusercontent.com/ravishar313/samx/main/docs/assets/samx-overview.png)
+
 All 40 `samtools` subcommands and flags work the same way: swap `samtools` for `samx` (or symlink/rename `samx` as `samtools` / `samtools.exe`) and existing bioinformatics scripts, pipelines, and downstream tools keep working with identical outputs — faster by default and without shared-library headaches.
 
 `v0.3.3` — compatible with `samtools 1.25` · MIT / Apache-2.0.

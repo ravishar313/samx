@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.3.3]
 
+![samx v0.1.0 to v0.3.3 overview](docs/assets/samx-v0.3.3-bento.png)
+
 Performance release for `sort -n`, `bedcov`, BGZF I/O, and `fastq` (co-authored with @joedzado, #17, #47).
 
 ### Performance
@@ -128,6 +130,8 @@ Performance, memory, binary-size, and bug-fix release.
 - **Build compatibility**: fixed `noodles-cram` `Box` array iterator for Rust `<= 1.95`.
 
 ## [0.1.0]
+
+![samx v0.1.0 launch overview](docs/assets/samx-v0.1.0-bento.png)
 
 Initial release targeting full compatibility with samtools 1.25 across Windows, macOS, and Linux.
 
