@@ -19,6 +19,14 @@ pub trait Order: Sync {
     /// The comparison is a total order on the key alone (coordinate), so any stable sort gives
     /// samtools' `ks_radixsort` result.
     const TOTAL: bool = false;
+    /// The comparison is a strict weak order (one stable result, however the sort gets there),
+    /// so the merges of a sort may be split between threads.
+    const CONSISTENT: bool = false;
+    /// `Some(natural)` when the comparison is exactly the read names' (`strnum_cmp` with
+    /// `natural`) and then the flag rank, which lets a block be sorted on copies of the names.
+    fn by_name(&self) -> Option<bool> {
+        None
+    }
     /// The key for `rec`, or the message samtools prints when it cannot be built.
     fn key(&self, rec: &[u8]) -> Result<Self::Key, String>;
     fn cmp(&self, a: &[u8], ka: &Self::Key, b: &[u8], kb: &Self::Key) -> Ordering;
@@ -146,7 +154,7 @@ fn strnum_cmp_after_8(a: &[u8], b: &[u8]) -> Ordering {
 
 /// READ1, READ2, (PRIMARY), SUPPLEMENTARY, SECONDARY.
 #[inline]
-fn flag_rank(f: u16) -> u16 {
+pub(super) fn flag_rank(f: u16) -> u16 {
     ((f & 0xc0) << 8) | ((f & 0x100) << 3) | ((f & 0x800) >> 3)
 }
 
@@ -169,6 +177,13 @@ pub struct QueryName {
 
 impl Order for QueryName {
     type Key = QueryNameKey;
+    /// Names order as their token strings do (the `natural_order_is_consistent` test), then
+    /// by flag rank.
+    const CONSISTENT: bool = true;
+    #[inline]
+    fn by_name(&self) -> Option<bool> {
+        Some(self.natural)
+    }
     #[inline]
     fn key(&self, rec: &[u8]) -> Result<QueryNameKey, String> {
         let q = rec.qname();
@@ -585,6 +600,86 @@ impl Order for TemplateCoordinate {
 
 #[cfg(test)]
 mod tests {
+    /// A C string as the tokens `strnum_cmp` walks: a digit run is a marker in the digit range,
+    /// its length without leading zeros and those digits; any other byte is itself. Comparing
+    /// two of these bytewise is a total order.
+    fn tokens(s: &[u8]) -> Vec<u8> {
+        let s = &s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())];
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < s.len() {
+            if s[i].is_ascii_digit() {
+                let mut j = i;
+                while j < s.len() && s[j].is_ascii_digit() {
+                    j += 1;
+                }
+                while i < j && s[i] == b'0' {
+                    i += 1;
+                }
+                out.push(b'0');
+                out.push((j - i) as u8);
+                out.extend_from_slice(&s[i..j]);
+                i = j;
+            } else {
+                out.push(s[i]);
+                i += 1;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn natural_order_is_consistent() {
+        // Every string up to a length over alphabets around the digit range, with and without
+        // NUL: `strnum_cmp` must agree with the bytewise order of the token strings.
+        for (alpha, max) in [(&b"019/:aA"[..], 4usize), (&b"\x0005a"[..], 5)] {
+            let mut all: Vec<Vec<u8>> = vec![Vec::new()];
+            let mut from = 0;
+            for _ in 0..max {
+                let to = all.len();
+                for i in from..to {
+                    for &c in alpha {
+                        let mut s = all[i].clone();
+                        s.push(c);
+                        all.push(s);
+                    }
+                }
+                from = to;
+            }
+            let toks: Vec<Vec<u8>> = all.iter().map(|s| tokens(s)).collect();
+            for (a, ta) in all.iter().zip(&toks) {
+                for (b, tb) in all.iter().zip(&toks) {
+                    assert_eq!(strnum_cmp(a, b, true), ta.cmp(tb), "{a:?} {b:?}");
+                }
+            }
+        }
+        // Longer random names.
+        let mut state = 0x243f_6a88_85a3_08d3u64;
+        let mut rnd = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let alpha = b"00112399:/.aB_";
+        for _ in 0..300_000 {
+            let mut mk = |base: &[u8]| {
+                let mut s = base[..rnd(base.len() + 1)].to_vec();
+                for _ in 0..rnd(12) {
+                    s.push(alpha[rnd(alpha.len())]);
+                }
+                s
+            };
+            let a = mk(b"");
+            let b = mk(&a);
+            assert_eq!(
+                strnum_cmp(&a, &b, true),
+                tokens(&a).cmp(&tokens(&b)),
+                "{a:?} {b:?}"
+            );
+        }
+    }
+
     #[test]
     fn strnum_prefix_skip_matches_full_walk() {
         let alpha = b"a0012:_9x\0";

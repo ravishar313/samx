@@ -207,6 +207,10 @@ enum Mode {
     },
     Multi {
         jobs: Option<mpsc::Sender<Job>>,
+        /// Workers' queue: when in-flight blocks hit the cap, the calling thread compresses a
+        /// queued block itself instead of sleeping until a worker finishes one.
+        job_rx: Arc<Mutex<mpsc::Receiver<Job>>>,
+        own_comp: Option<(i32, Compressor)>,
         done: mpsc::Receiver<Done>,
         workers: Vec<thread::JoinHandle<()>>,
         raw_pool: Arc<BufPool>,
@@ -356,6 +360,8 @@ impl BgzfWriter {
             } else {
                 Mode::Multi {
                     jobs: Some(jtx),
+                    job_rx: jrx,
+                    own_comp: None,
                     done: drx,
                     workers,
                     raw_pool,
@@ -414,9 +420,13 @@ impl BgzfWriter {
     }
 
     fn submit_job(&mut self, job: Job) -> io::Result<()> {
+        let level = self.level;
         let Mode::Multi {
             jobs,
+            job_rx,
+            own_comp,
             done,
+            raw_pool,
             comp_pool,
             sink,
             held,
@@ -433,6 +443,42 @@ impl BgzfWriter {
             Self::flush_held(held, next_seq, sink, comp_pool, failed);
         }
         while (self.seq - *next_seq) as usize >= *max_in_flight {
+            if let Ok(d) = done.try_recv() {
+                held.insert(d.seq, d);
+                Self::flush_held(held, next_seq, sink, comp_pool, failed);
+                continue;
+            }
+            // Help compress a queued block on the calling thread instead of sleeping while
+            // workers are busy (an idle worker holds the lock, so try_lock fails when empty).
+            if let Some(help) = job_rx.try_lock().ok().and_then(|g| g.try_recv().ok()) {
+                let (res, ulen) = match help.pre {
+                    Some(ulen) => (Ok(help.data), ulen),
+                    None => {
+                        let ulen = help.data.len();
+                        let mut out = comp_pool.get();
+                        let res = if ulen == 0 {
+                            out.clear();
+                            Ok(out)
+                        } else {
+                            compress_block(own_comp, level, &help.data, &mut out).map(|()| out)
+                        };
+                        raw_pool.put(help.data);
+                        (res, ulen)
+                    }
+                };
+                held.insert(
+                    help.seq,
+                    Done {
+                        seq: help.seq,
+                        comp: res,
+                        ulen,
+                        entries: help.entries,
+                        init: help.init,
+                    },
+                );
+                Self::flush_held(held, next_seq, sink, comp_pool, failed);
+                continue;
+            }
             let Ok(d) = done.recv() else {
                 return Err(match failed {
                     Some(e) => clone_io_error(e),

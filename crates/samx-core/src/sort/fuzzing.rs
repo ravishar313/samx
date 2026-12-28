@@ -64,7 +64,7 @@ fn run<O: Order>(o: &O, recs: &[Vec<u8>], header: &Header) {
         }
     }
     // Three "threads" so that inputs with 192+ records are split into chunks and merged.
-    let bounds = sort_blocks(o, &mut batch, 3);
+    let bounds = sort_blocks(o, &mut batch, 3, 1);
     let srcs = bounds
         .iter()
         .map(|&(a, b)| Source::Mem {
