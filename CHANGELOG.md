@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ![samx v0.1.0 to v0.3.3 overview](docs/assets/samx-v0.3.3-bento.png)
 
-Performance release for `sort -n`, `bedcov`, BGZF I/O, and `fastq` (co-authored with @joedzado, #17, #47).
+Performance release for `sort -n`, `bedcov`, BGZF I/O, and `fastq` (co-authored with [@joedzado](https://github.com/joedzado), [#17](https://github.com/ravishar313/samx/pull/17), [#47](https://github.com/ravishar313/samx/pull/47)).
 
 ### Performance
 - **Parallel mergesort & inline-name `sort -n`**: parallel bottom-up `ks_mergesort` (replaying exact serial stability order, with parallel cut merges for strict weak orders) and cache-friendly inline-name `sort -n` with shared-prefix stripping — `sort -n` (`large-coord-to-name`) at 4t drops from `6.05 s` to `3.46 s` (`1.89×` faster than `samtools 1.25` at matched 4t; `4.34 s` / `5.9×` at default threads), and `sort` (`large-spill-coord`) drops from `5.07 s` to `4.18 s` (`5.7×` at default threads).
